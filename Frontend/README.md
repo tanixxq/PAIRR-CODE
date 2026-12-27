@@ -1,16 +1,15 @@
-# React + Vite
+# PairCode web client
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+See the [local setup guide](../README.md#run-locally) for API and database configuration.
 
-Currently, two official plugins are available:
+Copy [.env.example](.env.example) to `.env` before starting the client. Vite exposes `VITE_*` values to the browser, so use public endpoints only.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+| Command | Purpose |
+| --- | --- |
+| `npm ci` | Install locked dependencies |
+| `npm run dev` | Start the development server |
+| `npm run lint` | Run ESLint |
+| `npm run build` | Build the production bundle |
+| `npm run preview` | Preview the build locally |
 
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+[Client configuration](src/config.js) keeps the HTTP API base and Socket.IO origin separate. [RoomEditor](src/Pages/RoomEditor.jsx) handles the collaborative editing interface.
