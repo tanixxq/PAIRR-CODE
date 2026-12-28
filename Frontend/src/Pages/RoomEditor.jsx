@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useParams, useNavigate, Link } from "react-router-dom";
+import { useParams, useNavigate } from "react-router-dom";
 import { useSocket } from "../Hooks/useSocket.js";
 import Editor from "@monaco-editor/react";
 import "./RoomEditor.css";
@@ -16,14 +16,18 @@ const AVATAR_COLORS = [
 ];
 
 const LANGUAGES = [
-  { id: "javascript", label: "JavaScript" },
-  { id: "typescript", label: "TypeScript" },
-  { id: "python", label: "Python" },
-  { id: "java", label: "Java" },
-  { id: "cpp", label: "C++" },
-  { id: "c", label: "C" },
-  { id: "go", label: "Go" }
+  { id: "javascript", label: "JavaScript", ext: "js" },
+  { id: "typescript", label: "TypeScript", ext: "ts" },
+  { id: "python", label: "Python", ext: "py" },
+  { id: "java", label: "Java", ext: "java" },
+  { id: "cpp", label: "C++", ext: "cpp" },
+  { id: "c", label: "C", ext: "c" },
+  { id: "go", label: "Go", ext: "go" }
 ];
+
+const LANGUAGE_EXT_MAP = Object.fromEntries(
+  LANGUAGES.map((lang) => [lang.id, lang.ext])
+);
 
 const RUN_TIMEOUT_MS = 22000;
 
@@ -101,14 +105,28 @@ function applyRemoteCode(editor, nextCode, isRemoteUpdateRef) {
   isRemoteUpdateRef.current = false;
 }
 
-function RoomEditorSession({ roomCode, socketRef, logout }) {
+function userHasSocket(user, socketId) {
+  if (!user || !socketId) return false;
+  if (Array.isArray(user.socketIds)) {
+    return user.socketIds.includes(socketId);
+  }
+  return user.socketId === socketId;
+}
+
+function RoomEditorSession({ roomCode, socket, logout }) {
   const navigate = useNavigate();
 
   const editorRef = useRef(null);
   const isRemoteUpdate = useRef(false);
   const typingTimeoutRef = useRef(null);
+  const isTypingLocalRef = useRef(false);
+  const remoteTypingTimersRef = useRef(new Map());
+  const visibilityRef = useRef("public");
   const isRunningRef = useRef(false);
-  const pendingInitStateRef = useRef(null);
+  const latestResultAtRef = useRef(0);
+  const copyTimerRef = useRef(null);
+  const latestCodeRef = useRef("");
+  const stdinRef = useRef(null);
 
   const [users, setUsers] = useState([]);
   const [typingUsers, setTypingUsers] = useState([]);
@@ -116,24 +134,37 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
   const [connected, setConnected] = useState(false);
   const [myId, setMyId] = useState(null);
   const [language, setLanguage] = useState("javascript");
+  const [editorSeedValue, setEditorSeedValue] = useState("");
+  const [isHydrated, setIsHydrated] = useState(false);
+  const [visibility, setVisibility] = useState("public");
+  const [joinRequests, setJoinRequests] = useState([]);
+  const [requestActionError, setRequestActionError] = useState("");
+  const [busyRequestId, setBusyRequestId] = useState(null);
+  const [showLeaveModal, setShowLeaveModal] = useState(false);
+  const [isLeaving, setIsLeaving] = useState(false);
   const [output, setOutput] = useState(null);
+  const [activeRun, setActiveRun] = useState(null);
   const [input, setInput] = useState("");
-  const [isRunning, setIsRunning] = useState(false);
+  const [shareInput, setShareInput] = useState(false);
+  const [ioTab, setIoTab] = useState("output");
+  const [copiedOutput, setCopiedOutput] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
   const [username, setUsername] = useState("");
   const [editingUsername, setEditingUsername] = useState(false);
   const [usernameInput, setUsernameInput] = useState("");
   const [usernameError, setUsernameError] = useState("");
+  const [isSavingUsername, setIsSavingUsername] = useState(false);
   const [mobileUsersOpen, setMobileUsersOpen] = useState(false);
+
+  const isRunning = Boolean(activeRun);
 
   // =========================
   // SOCKET EVENTS
   // =========================
 
   useEffect(() => {
-    const socket = socketRef.current;
-
     if (!socket) return;
+    const remoteTimers = remoteTypingTimersRef.current;
 
     const handleConnect = () => {
       setConnected(true);
@@ -145,6 +176,13 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
       setConnected(false);
       setMyId(null);
       setTypingUsers([]);
+      isTypingLocalRef.current = false;
+      for (const timer of remoteTimers.values()) {
+        clearTimeout(timer);
+      }
+      remoteTimers.clear();
+      setActiveRun(null);
+      isRunningRef.current = false;
     };
 
     const handleConnectError = (error) => {
@@ -159,13 +197,27 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
     const handleRoomUsers = (userList) => {
       setUsers(userList);
 
-      const activeIds = new Set(userList.map((u) => u.socketId));
-      setTypingUsers((current) => current.filter((id) => activeIds.has(id)));
+      const activeIds = new Set();
+      for (const u of userList) {
+        if (Array.isArray(u.socketIds)) {
+          for (const sid of u.socketIds) activeIds.add(sid);
+        } else if (u.socketId) {
+          activeIds.add(u.socketId);
+        }
+      }
+      setTypingUsers((current) => {
+        const next = current.filter((id) => activeIds.has(id));
+        for (const id of current) {
+          if (!activeIds.has(id)) {
+            const t = remoteTypingTimersRef.current.get(id);
+            if (t) clearTimeout(t);
+            remoteTypingTimersRef.current.delete(id);
+          }
+        }
+        return next;
+      });
 
-      const me = userList.find(
-        (user) => user.socketId === socket.id
-      );
-
+      const me = userList.find((user) => userHasSocket(user, socket.id));
       if (me) {
         setUsername(me.username);
       }
@@ -175,60 +227,102 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
       navigate("/dashboard", {
         replace: true,
         state: {
-          notice: payload?.reason || "You don't have access to this room."
+          notice: payload?.reason || "You don't have access to this room.",
+          roomCode: payload?.canRequest ? payload.roomCode : "",
+          pendingRoomCode: payload?.pending ? payload.roomCode : ""
         }
       });
     };
 
     const handleInitState = (state) => {
       if (!state || typeof state !== "object") return;
-      const { code, language: lang } = state;
-      const editor = editorRef.current;
+      const { code, language: lang, visibility: roomVis } = state;
 
-      if (typeof lang === "string" && lang) {
-        setLanguage(lang);
+      if (roomVis === "private" || roomVis === "public") {
+        visibilityRef.current = roomVis;
+        setVisibility(roomVis);
       }
 
-      if (typeof code === "string") {
-        if (editor) {
-          applyRemoteCode(editor, code, isRemoteUpdate);
-          pendingInitStateRef.current = null;
-        } else {
-          pendingInitStateRef.current = { code, language: lang };
-        }
+      const nextLang = typeof lang === "string" && lang ? lang : "javascript";
+      const nextCode = typeof code === "string" ? code : "";
+
+      latestCodeRef.current = nextCode;
+      setLanguage(nextLang);
+      setEditorSeedValue(nextCode);
+      setIsHydrated(true);
+
+      const editor = editorRef.current;
+      if (editor && editor.getModel?.()?.getLanguageId?.() === nextLang) {
+        applyRemoteCode(editor, nextCode, isRemoteUpdate);
       }
     };
 
     const handleCodeChange = (code) => {
       if (typeof code !== "string") return;
+      latestCodeRef.current = code;
       const editor = editorRef.current;
-      if (!editor) {
-        pendingInitStateRef.current = {
-          ...(pendingInitStateRef.current || {}),
-          code
-        };
-        return;
-      }
+      if (!editor) return;
 
       applyRemoteCode(editor, code, isRemoteUpdate);
     };
 
     const handleLanguageChange = (lang) => {
+      if (typeof lang !== "string" || !lang) return;
+      const currentCode = editorRef.current?.getValue?.() ?? latestCodeRef.current;
+      latestCodeRef.current = currentCode;
+      setEditorSeedValue(currentCode);
       setLanguage(lang);
     };
 
-    const handleTypingStart = (userId) => {
-      setTypingUsers((current) =>
-        current.includes(userId)
-          ? current
-          : [...current, userId]
-      );
+    const handleJoinRequestReceived = (payload) => {
+      if (!payload || payload.roomCode !== roomCode || !payload.request) return;
+      setJoinRequests((current) => {
+        if (current.some((r) => r.userId === payload.request.userId)) {
+          return current;
+        }
+        return [...current, payload.request];
+      });
     };
 
-    const handleTypingStop = (userId) => {
+    const handleJoinRequestsUpdated = (payload) => {
+      if (!payload || payload.roomCode !== roomCode || !Array.isArray(payload.requests)) return;
+      setJoinRequests(payload.requests);
+    };
+
+    const handleMemberLeft = () => {
+      socket.disconnect();
+      navigate("/dashboard", {
+        replace: true,
+        state: {
+          notice:
+            visibilityRef.current === "private"
+              ? "You left the private room. You'll need the owner's approval to join again."
+              : "You left the room."
+        }
+      });
+    };
+
+    const handleTypingStart = (socketId) => {
+      if (typeof socketId !== "string" || !socketId) return;
       setTypingUsers((current) =>
-        current.filter((id) => id !== userId)
+        current.includes(socketId) ? current : [...current, socketId]
       );
+      const prevTimer = remoteTypingTimersRef.current.get(socketId);
+      if (prevTimer) clearTimeout(prevTimer);
+      const timer = setTimeout(() => {
+        remoteTypingTimersRef.current.delete(socketId);
+        setTypingUsers((current) => current.filter((id) => id !== socketId));
+      }, 3500);
+      remoteTypingTimersRef.current.set(socketId, timer);
+    };
+
+    const handleTypingStop = (socketId) => {
+      const prevTimer = remoteTypingTimersRef.current.get(socketId);
+      if (prevTimer) {
+        clearTimeout(prevTimer);
+        remoteTypingTimersRef.current.delete(socketId);
+      }
+      setTypingUsers((current) => current.filter((id) => id !== socketId));
     };
 
     const handleMemberRemoved = () => {
@@ -239,6 +333,43 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
         state: {
           notice: "You were removed from the room."
         }
+      });
+    };
+
+    const handleExecutionStarted = (run) => {
+      if (!run || typeof run !== "object") return;
+      isRunningRef.current = true;
+      setActiveRun(run);
+      setPanelOpen(true);
+      setIoTab("output");
+    };
+
+    const handleExecutionResult = (payload) => {
+      if (!payload || typeof payload !== "object" || !payload.result) return;
+      const incomingStartedMs = payload.startedAt ? Date.parse(payload.startedAt) : 0;
+      const isValidMs = Number.isFinite(incomingStartedMs) && incomingStartedMs > 0;
+      // Never let a stale or restored result replace a newer live execution result.
+      if (isValidMs && incomingStartedMs < latestResultAtRef.current) return;
+      if (payload.isRestored && latestResultAtRef.current > 0) return;
+      if (isValidMs) {
+        latestResultAtRef.current = incomingStartedMs;
+      }
+
+      isRunningRef.current = false;
+      setActiveRun(null);
+      setPanelOpen(true);
+      setIoTab("output");
+      setOutput({
+        ...payload.result,
+        runId: payload.runId,
+        language: payload.language,
+        startedBy: payload.startedBy,
+        startedAt: payload.startedAt,
+        completedAt: payload.completedAt,
+        durationMs: payload.durationMs,
+        inputShared: Boolean(payload.inputShared),
+        sharedInput: payload.sharedInput,
+        isRestored: Boolean(payload.isRestored)
       });
     };
 
@@ -253,17 +384,32 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
     socket.on("typing-start", handleTypingStart);
     socket.on("typing-stop", handleTypingStop);
     socket.on("member-removed", handleMemberRemoved);
+    socket.on("member-left", handleMemberLeft);
+    socket.on("join-request-received", handleJoinRequestReceived);
+    socket.on("join-requests-updated", handleJoinRequestsUpdated);
+    socket.on("execution-started", handleExecutionStarted);
+    socket.on("execution-result", handleExecutionResult);
 
     if (socket.connected) {
       handleConnect();
+    } else {
+      socket.connect();
     }
 
     return () => {
+      clearTimeout(typingTimeoutRef.current);
+      if (socket.connected && isTypingLocalRef.current) {
+        socket.emit("typing-stop", roomCode);
+        isTypingLocalRef.current = false;
+      }
+      for (const timer of remoteTimers.values()) {
+        clearTimeout(timer);
+      }
+      remoteTimers.clear();
+
       if (socket.connected) {
         socket.emit("leave-room");
       }
-
-      clearTimeout(typingTimeoutRef.current);
 
       socket.off("connect", handleConnect);
       socket.off("disconnect", handleDisconnect);
@@ -276,8 +422,13 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
       socket.off("typing-start", handleTypingStart);
       socket.off("typing-stop", handleTypingStop);
       socket.off("member-removed", handleMemberRemoved);
+      socket.off("member-left", handleMemberLeft);
+      socket.off("join-request-received", handleJoinRequestReceived);
+      socket.off("join-requests-updated", handleJoinRequestsUpdated);
+      socket.off("execution-started", handleExecutionStarted);
+      socket.off("execution-result", handleExecutionResult);
     };
-  }, [roomCode, socketRef, navigate, logout]);
+  }, [roomCode, socket, navigate, logout]);
 
   // =========================
   // EDITOR
@@ -285,22 +436,14 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
 
   const handleEditorMount = (editor) => {
     editorRef.current = editor;
-    const pending = pendingInitStateRef.current;
-    if (pending) {
-      if (typeof pending.code === "string") {
-        applyRemoteCode(editor, pending.code, isRemoteUpdate);
-      }
-      if (typeof pending.language === "string" && pending.language) {
-        setLanguage(pending.language);
-      }
-      pendingInitStateRef.current = null;
+    if (editor.getValue() !== latestCodeRef.current) {
+      applyRemoteCode(editor, latestCodeRef.current, isRemoteUpdate);
     }
   };
 
   const handleEditorChange = (value) => {
     if (isRemoteUpdate.current || typeof value !== "string") return;
-
-    const socket = socketRef.current;
+    latestCodeRef.current = value;
 
     if (socket) {
       socket.emit("code-change", {
@@ -308,12 +451,18 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
         code: value
       });
 
-      socket.emit("typing-start", roomCode);
+      if (!isTypingLocalRef.current) {
+        isTypingLocalRef.current = true;
+        socket.emit("typing-start", roomCode);
+      }
 
       clearTimeout(typingTimeoutRef.current);
 
       typingTimeoutRef.current = setTimeout(() => {
-        socket.emit("typing-stop", roomCode);
+        if (isTypingLocalRef.current) {
+          isTypingLocalRef.current = false;
+          socket.emit("typing-stop", roomCode);
+        }
       }, 1000);
     }
   };
@@ -324,10 +473,10 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
 
   const handleLanguageChange = (e) => {
     const newLang = e.target.value;
-
+    const currentCode = editorRef.current?.getValue?.() ?? latestCodeRef.current;
+    latestCodeRef.current = currentCode;
+    setEditorSeedValue(currentCode);
     setLanguage(newLang);
-
-    const socket = socketRef.current;
 
     if (socket) {
       socket.emit("language-change", {
@@ -346,8 +495,8 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
       await navigator.clipboard.writeText(roomCode);
 
       setCopied(true);
-
-      setTimeout(() => {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
         setCopied(false);
       }, 1500);
     } catch (error) {
@@ -358,6 +507,21 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
     }
   };
 
+  useEffect(() => {
+    return () => clearTimeout(copyTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    if (!showLeaveModal) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape" && !isLeaving) {
+        setShowLeaveModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showLeaveModal, isLeaving]);
+
   const startEditingUsername = () => {
     setUsernameInput(username);
     setUsernameError("");
@@ -365,24 +529,29 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
   };
 
   const cancelEditingUsername = () => {
+    if (isSavingUsername) return;
     setUsernameError("");
     setEditingUsername(false);
   };
 
   const handleSaveUsername = async () => {
+    if (isSavingUsername) return;
     setUsernameError("");
+    setIsSavingUsername(true);
     try {
       const response = await apiClient.patch("/auth/username", {
         username: usernameInput
       });
 
       setUsername(response.data.user.username);
-      socketRef.current?.emit("username-updated");
+      socket?.emit("username-updated");
       setEditingUsername(false);
     } catch (error) {
       setUsernameError(
         error.response?.data?.message || "Failed to update username."
       );
+    } finally {
+      setIsSavingUsername(false);
     }
   };
 
@@ -392,8 +561,33 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
   // RUN CODE
   // =========================
 
+  const openInputPanel = () => {
+    setPanelOpen(true);
+    setIoTab("input");
+    requestAnimationFrame(() => {
+      stdinRef.current?.focus();
+    });
+  };
+
+  const handleCopyOutput = async () => {
+    if (!output) return;
+    const parts = [];
+    if (output.stdout) parts.push(output.stdout);
+    if (output.stderr) parts.push(output.stderr);
+    const text = parts.join("\n").trim();
+    if (!text) return;
+
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedOutput(true);
+      setTimeout(() => setCopiedOutput(false), 1500);
+    } catch {
+      // Clipboard may be unavailable in insecure contexts.
+    }
+  };
+
   const handleRun = async () => {
-    if (isRunningRef.current) return;
+    if (isRunningRef.current || activeRun) return;
 
     const editor = editorRef.current;
 
@@ -406,7 +600,7 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
 
     if (!code.trim()) {
       setPanelOpen(true);
-
+      setIoTab("output");
       setOutput({
         stdout: "",
         stderr: "Write some code first.",
@@ -417,44 +611,64 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
         memory: null,
         exitCode: 1
       });
-
       return;
     }
 
     isRunningRef.current = true;
-    setIsRunning(true);
     setPanelOpen(true);
-    setOutput(null);
+    setIoTab("output");
+
+    let keepActiveFromConflict = false;
 
     try {
       const res = await apiClient.post(
         "/execute",
         {
+          roomCode,
           language,
           code,
-          input
+          input,
+          shareInput
         },
         {
           timeout: RUN_TIMEOUT_MS
         }
       );
 
-      setOutput({
-        stdout: res.data.stdout || "",
-        stderr: res.data.stderr || "",
-        compileOutput: res.data.compileOutput || "",
-        status: res.data.status || (res.data.exitCode === 0 ? "Accepted" : "Execution failed"),
-        errorType: res.data.errorType || (res.data.exitCode === 0 ? "none" : "runtime_error"),
-        time: res.data.time ?? null,
-        memory: res.data.memory ?? null,
-        exitCode: res.data.exitCode
-      });
-
+      // Server also broadcasts execution-result via Socket.IO; apply locally
+      // as well (guarded against stale/older results) so the submitter always recovers.
+      if (res.data?.result) {
+        const incomingMs = res.data.startedAt ? Date.parse(res.data.startedAt) : 0;
+        const isFresh = !Number.isFinite(incomingMs) || incomingMs >= latestResultAtRef.current;
+        if (isFresh) {
+          if (Number.isFinite(incomingMs) && incomingMs > 0) {
+            latestResultAtRef.current = incomingMs;
+          }
+          setOutput({
+            ...res.data.result,
+            runId: res.data.runId,
+            language: res.data.language,
+            startedBy: res.data.startedBy,
+            startedAt: res.data.startedAt,
+            completedAt: res.data.completedAt,
+            durationMs: res.data.durationMs,
+            inputShared: Boolean(res.data.inputShared),
+            sharedInput: res.data.sharedInput,
+            isRestored: false
+          });
+        }
+      }
     } catch (error) {
+      const status = error.response?.status;
+      if (status === 409 && error.response?.data?.activeRun) {
+        keepActiveFromConflict = true;
+        setActiveRun(error.response.data.activeRun);
+        return;
+      }
+
       const timedOut =
         error.code === "ECONNABORTED" ||
         /timeout/i.test(error.message || "");
-      const status = error.response?.status;
       const errorType =
         error.response?.data?.errorType ||
         (timedOut
@@ -480,10 +694,11 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
         memory: null,
         exitCode: 1
       });
-
     } finally {
-      isRunningRef.current = false;
-      setIsRunning(false);
+      if (!keepActiveFromConflict) {
+        isRunningRef.current = false;
+        setActiveRun(null);
+      }
     }
   };
 
@@ -491,20 +706,89 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
   // USERS
   // =========================
 
+  const currentUser = users.find((user) => userHasSocket(user, myId));
+
+  // Load persisted pending join / reentry requests for the owner (both public and private rooms).
+  useEffect(() => {
+    if (!currentUser?.isOwner) return;
+    let cancelled = false;
+    apiClient
+      .get(`/rooms/${roomCode}/requests`)
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.data?.requests)) {
+          setJoinRequests(res.data.requests);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: real-time events still arrive while connected.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.isOwner, roomCode]);
+
+  const handleRequestDecision = async (requesterUserId, decision) => {
+    setRequestActionError("");
+    setBusyRequestId(requesterUserId);
+    try {
+      const res = await apiClient.post(
+        `/rooms/${roomCode}/requests/${requesterUserId}/${decision}`
+      );
+      if (Array.isArray(res.data?.requests)) {
+        setJoinRequests(res.data.requests);
+      } else {
+        setJoinRequests((curr) => curr.filter((r) => r.userId !== requesterUserId));
+      }
+    } catch (error) {
+      setRequestActionError(
+        error.response?.data?.message || `Failed to ${decision} request.`
+      );
+      setJoinRequests((curr) => curr.filter((r) => r.userId !== requesterUserId));
+    } finally {
+      setBusyRequestId(null);
+    }
+  };
+
+  const handleConfirmLeave = async () => {
+    setIsLeaving(true);
+    try {
+      const res = await apiClient.post(`/rooms/${roomCode}/leave`);
+      socket?.disconnect();
+      navigate("/dashboard", {
+        replace: true,
+        state: {
+          notice: res.data?.message || "You left the room."
+        }
+      });
+    } catch {
+      setShowLeaveModal(false);
+    } finally {
+      setIsLeaving(false);
+    }
+  };
+
+  const typingUserIds = useMemo(() => {
+    const ids = new Set();
+    if (typingUsers.length === 0) return ids;
+    for (const user of users) {
+      if (typingUsers.some((sid) => userHasSocket(user, sid))) {
+        ids.add(user.userId);
+      }
+    }
+    return ids;
+  }, [typingUsers, users]);
+
   const sortedUsers = useMemo(
     () =>
       [...users].sort((a, b) => {
-        if (a.socketId === myId) return -1;
-
-        if (b.socketId === myId) return 1;
-
-        return 0;
+        const aIsMe = userHasSocket(a, myId);
+        const bIsMe = userHasSocket(b, myId);
+        if (aIsMe) return -1;
+        if (bIsMe) return 1;
+        if (a.isOwner !== b.isOwner) return a.isOwner ? -1 : 1;
+        return a.username.localeCompare(b.username);
       }),
     [users, myId]
-  );
-
-  const currentUser = users.find(
-    (user) => user.socketId === myId
   );
 
   // =========================
@@ -520,13 +804,15 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
 
         <div className="room-nav__left">
 
-          <Link
-            to="/dashboard"
+          <button
+            type="button"
             className="room-nav__back"
-            aria-label="Back to dashboard"
+            onClick={() => setShowLeaveModal(true)}
+            aria-label="Leave room"
+            title="Leave room"
           >
             ←
-          </Link>
+          </button>
 
           <span className="room-nav__title">
             paircode
@@ -542,6 +828,18 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
             <span className="room-code-pill__action">
               {copied ? "copied" : "copy"}
             </span>
+          </button>
+
+          <span className={`room-visibility-badge room-visibility-badge--${visibility}`}>
+            {visibility}
+          </span>
+
+          <button
+            type="button"
+            className="room-leave-button"
+            onClick={() => setShowLeaveModal(true)}
+          >
+            Leave room
           </button>
 
         </div>
@@ -576,31 +874,29 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
 
             {sortedUsers
               .slice(0, 5)
-              .map((user) => (
-
+              .map((user) => {
+                const isMe = userHasSocket(user, myId);
+                return (
                 <div
-                  key={user.socketId}
+                  key={user.userId}
                   className="avatar"
                   style={{
-                    background:
-                      colorForId(
-                        user.socketId
-                      )
+                    background: colorForId(user.userId)
                   }}
                   title={
-                    user.socketId === myId
+                    isMe
                       ? "You"
                       : user.username
                   }
                 >
-                  {user.socketId === myId
+                  {isMe
                     ? "Y"
                     : user.username
                         .slice(0, 2)
                         .toUpperCase()}
                 </div>
-
-              ))}
+                );
+              })}
 
           </div>
 
@@ -646,14 +942,16 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
           type="button"
           className="room-username__save"
           onClick={handleSaveUsername}
+          disabled={isSavingUsername}
         >
-          Save
+          {isSavingUsername ? "Saving…" : "Save"}
         </button>
 
         <button
           type="button"
           className="room-username__save"
           onClick={cancelEditingUsername}
+          disabled={isSavingUsername}
         >
           Cancel
         </button>
@@ -682,28 +980,39 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
 
           <ul className="room-users">
 
-            {sortedUsers.map((user) => (
-
+            {sortedUsers.map((user) => {
+              const isMe = userHasSocket(user, myId);
+              return (
               <li
-                key={user.socketId}
+                key={user.userId}
                 className="room-user"
               >
 
                 <span
                   className="room-user__dot"
                   style={{
-                    background:
-                      colorForId(
-                        user.socketId
-                      )
+                    background: colorForId(user.userId)
                   }}
                 />
 
-                <span>
-                  {user.socketId === myId
-                    ? "You"
-                    : user.username}
+                <span className="room-user__name">
+                  {isMe ? "You" : user.username}
                 </span>
+
+                {!isMe && typingUserIds.has(user.userId) && (
+                  <span className="room-user__typing" aria-live="polite">
+                    typing…
+                  </span>
+                )}
+
+                {user.sessionCount > 1 && (
+                  <span
+                    className="room-user__sessions"
+                    title={`${user.sessionCount} active sessions`}
+                  >
+                    {user.sessionCount} tabs
+                  </span>
+                )}
 
                 {user.isOwner && (
                   <span className="room-user__owner">
@@ -712,17 +1021,18 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
                 )}
 
                 {currentUser?.isOwner &&
-                  user.socketId !== myId && (
+                  !user.isOwner &&
+                  user.userId !== currentUser.userId && (
 
                     <button
                       className="room-user__remove"
                       onClick={() =>
-                        socketRef.current?.emit(
+                        socket?.emit(
                           "remove-member",
                           {
                             roomCode,
-                            targetSocketId:
-                              user.socketId
+                            targetUserId: user.userId,
+                            targetSocketId: user.socketId
                           }
                         )
                       }
@@ -733,10 +1043,57 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
                 )}
 
               </li>
-
-            ))}
+              );
+            })}
 
           </ul>
+
+          {currentUser?.isOwner && (visibility === "private" || joinRequests.length > 0) && (
+            <div className="join-requests">
+              <p className="join-requests__label">
+                Join requests · {joinRequests.length}
+              </p>
+              {requestActionError && (
+                <p className="join-requests__error" role="alert">
+                  {requestActionError}
+                </p>
+              )}
+              {joinRequests.length === 0 ? (
+                <p className="join-requests__empty">No pending requests.</p>
+              ) : (
+                <ul className="join-requests__list">
+                  {joinRequests.map((req) => (
+                    <li key={req.userId} className="join-request">
+                      <span className="join-request__name">
+                        {req.username}
+                        {req.isReentry && (
+                          <span className="join-request__tag">Re-entry</span>
+                        )}
+                      </span>
+                      <div className="join-request__actions">
+                        <button
+                          type="button"
+                          className="join-request__btn join-request__btn--accept"
+                          disabled={busyRequestId === req.userId}
+                          onClick={() => handleRequestDecision(req.userId, "approve")}
+                        >
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          className="join-request__btn join-request__btn--reject"
+                          disabled={busyRequestId === req.userId}
+                          onClick={() => handleRequestDecision(req.userId, "reject")}
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
         </aside>
 
@@ -752,14 +1109,19 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
 
               <span className="file-tab__dot" />
 
-              main
+              {`main.${LANGUAGE_EXT_MAP[language] || "txt"}`}
 
             </div>
 
             <button
               className="run-button"
               onClick={handleRun}
-              disabled={isRunning}
+              disabled={isRunning || !connected}
+              title={
+                activeRun
+                  ? `${activeRun.startedBy?.username || "Someone"} is running ${activeRun.language}`
+                  : "Execute code in this room"
+              }
             >
 
               {isRunning ? (
@@ -781,9 +1143,22 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
               )}
 
               {isRunning
-                ? "Running…"
-                : "Run"}
+                ? activeRun?.startedBy?.userId &&
+                  currentUser?.userId &&
+                  activeRun.startedBy.userId !== currentUser.userId
+                  ? `${activeRun.startedBy.username} running…`
+                  : "Running…"
+                : "Run code"}
 
+            </button>
+
+            <button
+              type="button"
+              className="io-toggle-button"
+              onClick={openInputPanel}
+              disabled={isRunning}
+            >
+              Run with input
             </button>
 
             <button
@@ -792,7 +1167,7 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
               onClick={() => setPanelOpen((open) => !open)}
               aria-expanded={panelOpen}
             >
-              {panelOpen ? "Hide I/O" : "Input / Output"}
+              {panelOpen ? "Hide console" : "Console"}
             </button>
 
             <div className="language-select-wrapper">
@@ -850,103 +1225,64 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
 
           </div>
 
-          {/* TYPING INDICATOR */}
-
-          {typingUsers.length > 0 && (() => {
-            const typingNames = typingUsers.map((id) => {
-              const match = users.find((u) => u.socketId === id);
-              return match?.username || "Someone";
-            });
-            const label =
-              typingNames.length === 1
-                ? `${typingNames[0]} is typing…`
-                : typingNames.length === 2
-                  ? `${typingNames[0]} and ${typingNames[1]} are typing…`
-                  : `${typingNames.length} people are typing…`;
-
-            return <div className="typing-indicator">{label}</div>;
-          })()}
-
           {/* MONACO */}
 
           <div className="editor-wrapper">
-
-            <Editor
-              height="100%"
-              language={language}
-              defaultValue="// start typing..."
-              theme="vs-dark"
-              onMount={handleEditorMount}
-              onChange={handleEditorChange}
-              options={{
-                fontSize: 14,
-                fontFamily:
-                  "'JetBrains Mono', monospace",
-                minimap: {
-                  enabled: false
-                },
-                padding: {
-                  top: 16
-                },
-                smoothScrolling: true,
-                cursorBlinking: "smooth"
-              }}
-            />
-
+            {!isHydrated ? (
+              <div className="editor-loading" role="status">
+                {connected ? "Syncing room state…" : "Connecting to room…"}
+              </div>
+            ) : (
+              <Editor
+                key={`${roomCode}:${language}`}
+                path={`room-${roomCode}.${LANGUAGE_EXT_MAP[language] || "txt"}`}
+                height="100%"
+                language={language}
+                defaultValue={editorSeedValue}
+                keepCurrentModel={false}
+                theme="vs-dark"
+                onMount={handleEditorMount}
+                onChange={handleEditorChange}
+                options={{
+                  fontSize: 14,
+                  fontFamily: "'JetBrains Mono', monospace",
+                  minimap: { enabled: false },
+                  padding: { top: 16 },
+                  smoothScrolling: true,
+                  cursorBlinking: "smooth"
+                }}
+              />
+            )}
           </div>
 
-          {/* INPUT + OUTPUT PANELS */}
+          {/* TERMINAL I/O PANEL */}
 
           {panelOpen && (
-
-            <>
-
-              {/* INPUT PANEL */}
-
-              <div className="input-panel">
-
-                <div className="input-panel__header">
-
-                  <span className="input-panel__title">
-                    Input
-                  </span>
-
+            <section className="io-console" aria-label="Execution input and output">
+              <div className="io-console__bar">
+                <div className="io-console__tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={ioTab === "input"}
+                    className={`io-console__tab ${ioTab === "input" ? "io-console__tab--active" : ""}`}
+                    onClick={() => setIoTab("input")}
+                  >
+                    Input (stdin)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={ioTab === "output"}
+                    className={`io-console__tab ${ioTab === "output" ? "io-console__tab--active" : ""}`}
+                    onClick={() => setIoTab("output")}
+                  >
+                    Output
+                  </button>
                 </div>
 
-                <textarea
-                  className="input-panel__textarea"
-                  aria-label="Program standard input"
-                  value={input}
-                  onChange={(e) =>
-                    setInput(e.target.value)
-                  }
-                  placeholder="Enter input for your program..."
-                  spellCheck="false"
-                />
-
-              </div>
-
-              {/* OUTPUT PANEL */}
-
-              <section
-                className={`output-panel ${
-                  output
-                    ? output.exitCode === 0
-                      ? "output-panel--ok"
-                      : "output-panel--error"
-                    : ""
-                }`}
-              >
-
-                {/* HEADER */}
-
-                <div className="output-panel__header">
-
-                  <span className="output-panel__title">
-                    Output
-                  </span>
-
-                  {output && (output.time !== null || output.memory !== null) && (
+                <div className="io-console__actions">
+                  {output && ioTab === "output" && (output.time !== null || output.memory !== null) && (
                     <span className="output-panel__meta">
                       {output.time !== null ? `${output.time}s` : ""}
                       {output.time !== null && output.memory !== null ? " · " : ""}
@@ -954,99 +1290,265 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
                     </span>
                   )}
 
+                  {ioTab === "output" && output && (output.stdout || output.stderr) && (
+                    <button
+                      type="button"
+                      className="io-console__action"
+                      onClick={handleCopyOutput}
+                    >
+                      {copiedOutput ? "Copied" : "Copy output"}
+                    </button>
+                  )}
+
+                  {ioTab === "output" && output && (
+                    <button
+                      type="button"
+                      className="io-console__action"
+                      onClick={() => setOutput(null)}
+                    >
+                      Clear output
+                    </button>
+                  )}
+
+                  {ioTab === "input" && input && (
+                    <button
+                      type="button"
+                      className="io-console__action"
+                      onClick={() => setInput("")}
+                    >
+                      Clear input
+                    </button>
+                  )}
+
                   <button
+                    type="button"
                     className="output-panel__close"
-                    onClick={() =>
-                      setPanelOpen(false)
-                    }
-                    aria-label="Close output panel"
+                    onClick={() => setPanelOpen(false)}
+                    aria-label="Close console panel"
                   >
                     ✕
                   </button>
-
                 </div>
+              </div>
 
-                {/* RESULT */}
-
-                {output && (
-
-                  <div
-                    className={`output-panel__result ${
-                      output.exitCode === 0
-                        ? "output-panel__result--ok"
-                        : output.errorType === "infrastructure" ||
-                            output.errorType === "infrastructure_timeout" ||
-                            output.errorType === "rate_limit"
-                          ? "output-panel__result--warn"
-                          : "output-panel__result--error"
-                    }`}
-                  >
-
-                    <span className="output-panel__result-icon">
-                      {output.exitCode === 0
-                        ? "✓"
-                        : output.errorType === "infrastructure" ||
-                            output.errorType === "infrastructure_timeout" ||
-                            output.errorType === "rate_limit"
-                          ? "!"
-                          : "✕"}
+              {ioTab === "input" ? (
+                <div className="io-console__input-view">
+                  <div className="io-console__hint">
+                    <span>
+                      Predefined input (stdin) sent before execution starts (not interactive). Output is shared with the room — anything printed, including echoed input, is visible to all participants.
                     </span>
+                  </div>
+                  <textarea
+                    ref={stdinRef}
+                    className="input-panel__textarea"
+                    aria-label="Predefined program standard input"
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !isRunning && connected) {
+                        e.preventDefault();
+                        handleRun();
+                      }
+                    }}
+                    placeholder={"Enter multiline input here…\nExample:\n5\n10 20 30 40 50"}
+                    spellCheck="false"
+                  />
+                  <div className="io-console__input-footer">
+                    <label className="io-console__share">
+                      <input
+                        type="checkbox"
+                        checked={shareInput}
+                        onChange={(e) => setShareInput(e.target.checked)}
+                      />
+                      <span>Share input with room (private by default)</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="run-button"
+                      onClick={handleRun}
+                      disabled={isRunning || !connected}
+                    >
+                      {isRunning ? "Running…" : "Execute with input"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className={`io-console__output-view ${
+                    activeRun
+                      ? ""
+                      : output
+                        ? output.exitCode === 0
+                          ? "output-panel--ok"
+                          : output.errorType === "infrastructure" ||
+                              output.errorType === "infrastructure_timeout" ||
+                              output.errorType === "rate_limit"
+                            ? "output-panel--warn"
+                            : "output-panel--error"
+                        : ""
+                  }`}
+                >
+                  {activeRun && (
+                    <div className="output-panel__loading">
+                      <span className="output-panel__loading-dot" />
+                      <span>
+                        <strong>{activeRun.startedBy?.username || "Participant"}</strong> is running{" "}
+                        {LANGUAGES.find((l) => l.id === activeRun.language)?.label || activeRun.language}…
+                      </span>
+                      {activeRun.startedAt && (
+                        <span className="output-panel__run-meta">
+                          {new Date(activeRun.startedAt).toLocaleTimeString()}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
-                    <div className="output-panel__result-content">
+                  {!activeRun && !output && (
+                    <div className="io-console__empty">
+                      No execution output yet. Click <strong>Run code</strong> or{" "}
+                      <strong>Run with input</strong> to execute in this room.
+                    </div>
+                  )}
 
-                      <span className="output-panel__result-text">
-                        {formatExecutionTitle(output)}
+                  {!activeRun && output && (
+                    <div
+                      className={`output-panel__result ${
+                        output.exitCode === 0
+                          ? "output-panel__result--ok"
+                          : output.errorType === "infrastructure" ||
+                              output.errorType === "infrastructure_timeout" ||
+                              output.errorType === "rate_limit"
+                            ? "output-panel__result--warn"
+                            : "output-panel__result--error"
+                      }`}
+                    >
+                      <span className="output-panel__result-icon">
+                        {output.exitCode === 0
+                          ? "✓"
+                          : output.errorType === "infrastructure" ||
+                              output.errorType === "infrastructure_timeout" ||
+                              output.errorType === "rate_limit"
+                            ? "!"
+                            : "✕"}
                       </span>
 
-                      {output.stdout && (
-                        <div className="output-panel__stream">
-                          <span className="output-panel__stream-label">stdout</span>
-                          <pre className="output-panel__stdout">
-                            {output.stdout}
-                          </pre>
-                        </div>
-                      )}
-
-                      {output.stderr && (
-                        <div className="output-panel__stream">
-                          <span className="output-panel__stream-label">
-                            {output.errorType === "compile_error" ? "compiler" : "stderr"}
+                      <div className="output-panel__result-content">
+                        <div className="output-panel__result-header">
+                          {output.isRestored && (
+                            <span className="output-panel__restored-badge">
+                              Previous result
+                            </span>
+                          )}
+                          <span className="output-panel__result-text">
+                            {formatExecutionTitle(output)}
                           </span>
-                          <pre className="output-panel__error-message">
-                            {output.stderr}
-                          </pre>
+                          {output.startedBy?.username && (
+                            <span className="output-panel__run-meta">
+                              {output.isRestored ? "Last run by " : "Run by "}
+                              {output.startedBy.username}
+                              {output.language
+                                ? ` · ${LANGUAGES.find((l) => l.id === output.language)?.label || output.language}`
+                                : ""}
+                              {output.completedAt
+                                ? ` · ${new Date(output.completedAt).toLocaleTimeString()}`
+                                : ""}
+                              {typeof output.durationMs === "number"
+                                ? ` · ${(output.durationMs / 1000).toFixed(2)}s`
+                                : ""}
+                            </span>
+                          )}
                         </div>
-                      )}
 
+                        {output.inputShared && typeof output.sharedInput === "string" && (
+                          <div className="output-panel__stream">
+                            <span className="output-panel__stream-label">shared stdin</span>
+                            <pre className="output-panel__stdin-echo">{output.sharedInput || "(empty)"}</pre>
+                          </div>
+                        )}
+
+                        {output.stdout && (
+                          <div className="output-panel__stream">
+                            <span className="output-panel__stream-label">stdout</span>
+                            <pre className="output-panel__stdout">{output.stdout}</pre>
+                          </div>
+                        )}
+
+                        {output.stderr && (
+                          <div className="output-panel__stream">
+                            <span className="output-panel__stream-label">
+                              {output.errorType === "compile_error"
+                                ? "compiler error"
+                                : output.errorType === "infrastructure" ||
+                                    output.errorType === "infrastructure_timeout" ||
+                                    output.errorType === "rate_limit"
+                                  ? "service error"
+                                  : "stderr"}
+                            </span>
+                            <pre className="output-panel__error-message">{output.stderr}</pre>
+                          </div>
+                        )}
+
+                        {output.outputTruncated && (
+                          <span className="output-panel__truncated">
+                            Output was truncated to protect room performance.
+                          </span>
+                        )}
+                      </div>
                     </div>
-
-                  </div>
-
-                )}
-
-                {/* LOADING */}
-
-                {isRunning && (
-
-                  <div className="output-panel__loading">
-
-                    <span className="output-panel__loading-dot" />
-
-                    Running your code…
-
-                  </div>
-
-                )}
-
-              </section>
-
-            </>
-
+                  )}
+                </div>
+              )}
+            </section>
           )}
 
         </main>
 
       </div>
+
+      {showLeaveModal && (
+        <div
+          className="leave-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="leave-modal-title"
+        >
+          <div className="leave-modal">
+            <p className="leave-modal__eyebrow">paircode / leave</p>
+            <h2 id="leave-modal-title" className="leave-modal__title">
+              {currentUser?.isOwner
+                ? "Leave the editor?"
+                : visibility === "private"
+                  ? "Leave private room?"
+                  : "Leave room?"}
+            </h2>
+            <p className="leave-modal__body">
+              {currentUser?.isOwner
+                ? "You remain the owner and can return to this room anytime."
+                : visibility === "private"
+                  ? "Leave private room? You'll need the owner's approval to join again."
+                  : "You can rejoin this public room anytime using the room code."}
+            </p>
+            <div className="leave-modal__actions">
+              <button
+                type="button"
+                className="leave-modal__btn leave-modal__btn--stay"
+                onClick={() => setShowLeaveModal(false)}
+                disabled={isLeaving}
+              >
+                Stay in Room
+              </button>
+              <button
+                type="button"
+                className="leave-modal__btn leave-modal__btn--leave"
+                onClick={handleConfirmLeave}
+                disabled={isLeaving}
+              >
+                {isLeaving ? "Leaving…" : "Leave Room"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
     </div>
   );
@@ -1056,13 +1558,13 @@ function RoomEditor() {
   const { roomCode: rawRoomCode } = useParams();
   const roomCode = (rawRoomCode || "").trim().toUpperCase();
   const { token, logout } = useAuth();
-  const socketRef = useSocket(token);
+  const socket = useSocket(token);
 
   return (
     <RoomEditorSession
       key={roomCode}
       roomCode={roomCode}
-      socketRef={socketRef}
+      socket={socket}
       logout={logout}
     />
   );

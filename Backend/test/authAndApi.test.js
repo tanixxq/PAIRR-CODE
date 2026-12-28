@@ -82,22 +82,27 @@ test("generateRoomCode creates 6-char codes and createRoom retries on E11000 col
     assert.deepEqual(created.removedUsers, []);
 });
 
-test("joinRoom blocks removed users from rejoining without owner permission", async () => {
+test("joinRoom requires owner re-approval for removed users (no direct reentry)", async () => {
     const room = {
         roomCode: "ROOM99",
+        visibility: "public",
         createdBy: "owner-1",
         members: ["owner-1"],
         removedUsers: ["kicked-1"],
+        pendingRequests: [],
         async save() {
             return this;
         }
     };
     const RoomModel = { async findOne() { return room; } };
+    const UserModel = { async findById(id) { return { _id: id, username: "kicked_user" }; } };
 
-    await assert.rejects(
-        () => joinRoom({ roomCode: "room99", userId: "kicked-1", RoomModel }),
-        (err) => err instanceof AppError && err.statusCode === 403
-    );
+    const res = await joinRoom({ roomCode: "room99", userId: "kicked-1", RoomModel, UserModel });
+    assert.equal(res.status, "pending");
+    assert.equal(res.isReentry, true);
+    assert.equal("room" in res, false);
+    assert.equal(room.members.includes("kicked-1"), false);
+    assert.equal(room.removedUsers.includes("kicked-1"), true);
 
     await assert.rejects(
         () => joinRoom({ roomCode: "MISSING", userId: "owner-1", RoomModel: { async findOne() { return null; } } }),

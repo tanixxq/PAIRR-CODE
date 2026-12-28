@@ -14,7 +14,15 @@ async function startServer() {
     await connectDB();
 
     const server = http.createServer(app);
-    const { io, flushAll } = attachSocketServer(server);
+    const socketHandle = attachSocketServer(server, {
+        executionCoordinator: app.locals.executionCoordinator
+    });
+    const { io, flushAll } = socketHandle;
+    app.locals.socketControls = {
+        revokeUserFromRoom: socketHandle.revokeUserFromRoom,
+        notifyOwnerJoinRequest: socketHandle.notifyOwnerJoinRequest,
+        notifyRequestDecided: socketHandle.notifyRequestDecided
+    };
 
     let shuttingDown = false;
     const shutdown = (signal) => {

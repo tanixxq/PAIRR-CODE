@@ -1,23 +1,30 @@
-import { executeCode } from "../Services/executeServices.js";
 import { AppError } from "../utils/AppError.js";
 
-export function createExecuteController(runExecution = executeCode) {
+export function createExecuteController(getCoordinator) {
     return async (req, res) => {
         try {
-            const { language, code, input } = req.body || {};
+            const { roomCode, language, code, input, shareInput } = req.body || {};
+            const coordinator =
+                typeof getCoordinator === "function"
+                    ? getCoordinator(req)
+                    : getCoordinator;
 
-            const result = await runExecution({
+            const payload = await coordinator.executeInRoom({
+                roomCode,
+                userId: req.userId,
                 language,
                 code,
-                input: input === undefined ? "" : input
+                input: input === undefined ? "" : input,
+                shareInput
             });
 
-            return res.status(200).json(result);
+            return res.status(200).json(payload);
         } catch (error) {
             if (error instanceof AppError) {
                 return res.status(error.statusCode).json({
                     message: error.expose ? error.message : "Execution failed",
-                    errorType: error.errorType
+                    errorType: error.errorType,
+                    ...(error.activeRun ? { activeRun: error.activeRun } : {})
                 });
             }
 
@@ -30,4 +37,4 @@ export function createExecuteController(runExecution = executeCode) {
     };
 }
 
-export const run = createExecuteController(executeCode);
+export const run = createExecuteController((req) => req.app.locals.executionCoordinator);

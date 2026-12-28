@@ -7,8 +7,11 @@ import roomRoutes from "./Routes/roomRoutes.js";
 import executeRoutes from "./Routes/executeRoutes.js";
 import { createCorsOriginHandler, parseAllowedOrigins } from "./config/env.js";
 import { errorHandler, notFoundHandler } from "./Middleware/errorMiddleware.js";
+import { createRoomExecutionCoordinator } from "./Services/roomExecutionCoordinator.js";
 
 const app = express();
+
+app.locals.executionCoordinator = createRoomExecutionCoordinator();
 
 app.disable("x-powered-by");
 

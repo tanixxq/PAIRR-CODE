@@ -28,6 +28,7 @@ export function attachSocketServer(
         UserModel = User,
         getAllowedOrigins = parseAllowedOrigins,
         persistDebounceMs = 500,
+        executionCoordinator = null,
         logger = console
     } = {}
 ) {
@@ -39,10 +40,26 @@ export function attachSocketServer(
         }
     });
 
+    executionCoordinator?.attachIO(io);
+
     const roomMembers = new Map(); // roomCode -> Set<socketId>
     const roomState = new Map(); // roomCode -> { code, language }
+    const roomOwnerIds = new Map(); // roomCode -> immutable creator userId string
+    const roomVisibility = new Map(); // roomCode -> "public" | "private"
+    const typingSocketsByRoom = new Map(); // roomCode -> Set<socketId>
     const persistenceState = new Map(); // roomCode -> { timer, dirty, version, persistedVersion, inFlight }
     const inFlightRemovals = new Map(); // roomCode -> Set<userId>
+
+    const clearTypingSocket = (roomCode, socketId, { emit = true } = {}) => {
+        const typingSet = typingSocketsByRoom.get(roomCode);
+        if (!typingSet || !typingSet.delete(socketId)) return;
+        if (typingSet.size === 0) {
+            typingSocketsByRoom.delete(roomCode);
+        }
+        if (emit) {
+            io.to(roomCode).emit("typing-stop", socketId);
+        }
+    };
 
     const getOrCreatePersistenceEntry = (roomCode) => {
         let entry = persistenceState.get(roomCode);
@@ -157,25 +174,37 @@ export function attachSocketServer(
         const members = roomMembers.get(roomCode);
         if (!members) return [];
 
-        const users = [];
+        const ownerId = roomOwnerIds.get(roomCode) || null;
+        const grouped = new Map(); // userId -> aggregated presence entry
 
         for (const socketId of members) {
             const memberSocket = io.sockets.sockets.get(socketId);
 
-            if (!memberSocket || !memberSocket.data.username) {
+            if (!memberSocket || !memberSocket.data.username || !memberSocket.data.userId) {
                 members.delete(socketId);
                 continue;
             }
 
-            users.push({
+            const userId = memberSocket.data.userId;
+            const existing = grouped.get(userId);
+            if (existing) {
+                existing.socketIds.push(socketId);
+                existing.sessionCount += 1;
+                existing.username = memberSocket.data.username;
+                continue;
+            }
+
+            grouped.set(userId, {
                 socketId,
-                userId: memberSocket.data.userId,
+                socketIds: [socketId],
+                userId,
                 username: memberSocket.data.username,
-                isOwner: Boolean(memberSocket.data.isOwner)
+                isOwner: ownerId ? userId === ownerId : Boolean(memberSocket.data.isOwner),
+                sessionCount: 1
             });
         }
 
-        return users;
+        return [...grouped.values()];
     };
 
     const getAuthorizedRoom = (socket) => {
@@ -194,7 +223,11 @@ export function attachSocketServer(
                 .finally(() => {
                     if (!roomMembers.has(roomCode) && !persistenceState.get(roomCode)?.dirty) {
                         roomState.delete(roomCode);
+                        roomOwnerIds.delete(roomCode);
+                        roomVisibility.delete(roomCode);
+                        typingSocketsByRoom.delete(roomCode);
                         persistenceState.delete(roomCode);
+                        executionCoordinator?.clearRoom(roomCode);
                     }
                 })
                 .catch(() => {});
@@ -202,7 +235,11 @@ export function attachSocketServer(
         }
 
         roomState.delete(roomCode);
+        roomOwnerIds.delete(roomCode);
+        roomVisibility.delete(roomCode);
+        typingSocketsByRoom.delete(roomCode);
         persistenceState.delete(roomCode);
+        executionCoordinator?.clearRoom(roomCode);
     };
 
     const leaveCurrentRoom = (socket) => {
@@ -227,7 +264,7 @@ export function attachSocketServer(
         }
 
         io.to(roomCode).emit("room-users", getRoomList(roomCode));
-        io.to(roomCode).emit("typing-stop", socket.id);
+        clearTypingSocket(roomCode, socket.id, { emit: true });
     };
 
     const safeHandler = (socket, eventName, handler) => async (...args) => {
@@ -309,6 +346,7 @@ export function attachSocketServer(
                     return;
                 }
 
+                const visibility = room.visibility === "private" ? "private" : "public";
                 const isOwner = room.createdBy.toString() === socket.data.userId;
                 const isMember = room.members.some(
                     (memberId) => memberId.toString() === socket.data.userId
@@ -321,10 +359,23 @@ export function attachSocketServer(
                 );
 
                 if ((!isMember || isRemovedInDb || isRemovalInFlight) && !isOwner) {
+                    const isPending =
+                        Array.isArray(room.pendingRequests) &&
+                        room.pendingRequests.some((r) => r.user?.toString?.() === socket.data.userId);
+
                     socket.emit("room-access-denied", {
-                        reason:
-                            isRemovedInDb || isRemovalInFlight
-                                ? "You were removed from this room"
+                        roomCode,
+                        visibility,
+                        canRequest: (visibility === "private" || isRemovedInDb) && !isRemovalInFlight,
+                        pending: isPending,
+                        reason: isPending
+                            ? isRemovedInDb
+                                ? "Your re-entry request is pending owner approval."
+                                : "Your join request is pending owner approval."
+                            : isRemovedInDb || isRemovalInFlight
+                              ? "You were removed from this room. Request access from the Dashboard to rejoin."
+                              : visibility === "private"
+                                ? "This is a private room. Request access from the Dashboard to join."
                                 : "You are not a member of this room"
                     });
                     return;
@@ -333,6 +384,10 @@ export function attachSocketServer(
                 if (socket.data.roomCode && socket.data.roomCode !== roomCode) {
                     leaveCurrentRoom(socket);
                 }
+
+                const ownerId = room.createdBy.toString();
+                roomOwnerIds.set(roomCode, ownerId);
+                roomVisibility.set(roomCode, visibility);
 
                 socket.data.isOwner = isOwner;
                 socket.data.roomCode = roomCode;
@@ -357,7 +412,24 @@ export function attachSocketServer(
                 }
 
                 io.to(roomCode).emit("room-users", getRoomList(roomCode));
-                socket.emit("init-state", roomState.get(roomCode));
+                socket.emit("init-state", {
+                    ...roomState.get(roomCode),
+                    visibility
+                });
+
+                const activeRun = executionCoordinator?.getActiveExecution(roomCode);
+                if (activeRun) {
+                    socket.emit("execution-started", activeRun);
+                } else {
+                    const lastRun = executionCoordinator?.getLastResult(roomCode);
+                    if (lastRun) {
+                        // Explicitly mark cached results so refresh never looks like a new auto-run.
+                        socket.emit("execution-result", {
+                            ...lastRun,
+                            isRestored: true
+                        });
+                    }
+                }
             })
         );
 
@@ -407,11 +479,13 @@ export function attachSocketServer(
                     return;
                 }
 
-                const { targetSocketId } = payload;
-                if (typeof targetSocketId !== "string" || !targetSocketId.trim()) {
+                const { targetSocketId, targetUserId: rawTargetUserId } = payload;
+                const hasSocketId = typeof targetSocketId === "string" && targetSocketId.trim().length > 0;
+                const hasUserId = typeof rawTargetUserId === "string" && rawTargetUserId.trim().length > 0;
+                if (!hasSocketId && !hasUserId) {
                     socket.emit("socket-error", {
                         event: "remove-member",
-                        message: "Invalid target socket"
+                        message: "Invalid target user"
                     });
                     return;
                 }
@@ -419,7 +493,10 @@ export function attachSocketServer(
                 const room = await RoomModel.findOne({ roomCode });
                 if (!room) return;
 
-                if (room.createdBy.toString() !== socket.data.userId) {
+                const ownerId = room.createdBy.toString();
+                roomOwnerIds.set(roomCode, ownerId);
+
+                if (ownerId !== socket.data.userId) {
                     socket.emit("socket-error", {
                         event: "remove-member",
                         message: "Only the room owner can remove members"
@@ -427,18 +504,24 @@ export function attachSocketServer(
                     return;
                 }
 
-                const targetSocket = io.sockets.sockets.get(targetSocketId);
-                if (
-                    !targetSocket ||
-                    targetSocket.data.roomCode !== roomCode ||
-                    !targetSocket.rooms.has(roomCode)
-                ) {
+                let targetUserId = hasUserId ? rawTargetUserId.trim() : null;
+                if (!targetUserId && hasSocketId) {
+                    const targetSocket = io.sockets.sockets.get(targetSocketId);
+                    if (
+                        !targetSocket ||
+                        targetSocket.data.roomCode !== roomCode ||
+                        !targetSocket.rooms.has(roomCode)
+                    ) {
+                        return;
+                    }
+                    targetUserId = targetSocket.data.userId;
+                }
+
+                if (!targetUserId) {
                     return;
                 }
 
-                const targetUserId = targetSocket.data.userId;
-
-                if (targetUserId === socket.data.userId) {
+                if (targetUserId === ownerId) {
                     socket.emit("socket-error", {
                         event: "remove-member",
                         message: "Room owner cannot remove themselves"
@@ -483,6 +566,7 @@ export function attachSocketServer(
                                 memberSocket.data.roomCode = null;
                                 memberSocket.data.isOwner = false;
                                 io.to(roomCode).emit("typing-stop", socketId);
+                                clearTypingSocket(roomCode, socketId, { emit: false });
                             }
                         }
 
@@ -673,6 +757,17 @@ export function attachSocketServer(
                     return;
                 }
 
+                let typingSet = typingSocketsByRoom.get(roomCode);
+                if (!typingSet) {
+                    typingSet = new Set();
+                    typingSocketsByRoom.set(roomCode, typingSet);
+                }
+
+                if (typingSet.has(socket.id)) {
+                    return;
+                }
+
+                typingSet.add(socket.id);
                 socket.to(roomCode).emit("typing-start", socket.id);
             })
         );
@@ -690,7 +785,7 @@ export function attachSocketServer(
                     return;
                 }
 
-                socket.to(roomCode).emit("typing-stop", socket.id);
+                clearTypingSocket(roomCode, socket.id, { emit: true });
             })
         );
 
@@ -707,9 +802,72 @@ export function attachSocketServer(
         });
     });
 
+    const revokeUserFromRoom = (roomCode, targetUserId, { reason = "removed" } = {}) => {
+        const members = roomMembers.get(roomCode);
+        const socketsToRevoke = [];
+
+        if (members) {
+            for (const socketId of [...members]) {
+                const memberSocket = io.sockets.sockets.get(socketId);
+                if (memberSocket && memberSocket.data.userId === targetUserId) {
+                    socketsToRevoke.push(memberSocket);
+                    members.delete(socketId);
+                    memberSocket.leave(roomCode);
+                    memberSocket.data.joinSeq = (memberSocket.data.joinSeq || 0) + 1;
+                    memberSocket.data.roomCode = null;
+                    memberSocket.data.isOwner = false;
+                    io.to(roomCode).emit("typing-stop", socketId);
+                    clearTypingSocket(roomCode, socketId, { emit: false });
+                }
+            }
+
+            if (members.size === 0) {
+                roomMembers.delete(roomCode);
+                cleanupEmptyRoom(roomCode);
+            }
+        }
+
+        for (const revokedSocket of socketsToRevoke) {
+            if (reason === "removed") {
+                revokedSocket.emit("member-removed", { roomCode });
+            } else {
+                revokedSocket.emit("member-left", { roomCode });
+            }
+            setTimeout(() => {
+                if (revokedSocket.connected) {
+                    revokedSocket.disconnect(true);
+                }
+            }, 50).unref?.();
+        }
+
+        io.to(roomCode).emit("room-users", getRoomList(roomCode));
+    };
+
+    const notifyOwnerJoinRequest = ({ roomCode, ownerId, request }) => {
+        for (const s of io.sockets.sockets.values()) {
+            if (s.data.userId === ownerId && s.data.roomCode === roomCode) {
+                s.emit("join-request-received", { roomCode, request });
+            }
+        }
+    };
+
+    const notifyRequestDecided = ({ roomCode, ownerId, requesterUserId, status, requests }) => {
+        for (const s of io.sockets.sockets.values()) {
+            if (s.data.userId === ownerId && s.data.roomCode === roomCode) {
+                s.emit("join-requests-updated", { roomCode, requests });
+            }
+            if (s.data.userId === requesterUserId) {
+                s.emit("join-request-updated", { roomCode, status });
+            }
+        }
+    };
+
     return {
         io,
         flushAll,
-        _state: { roomMembers, roomState, persistenceState, inFlightRemovals }
+        revokeUserFromRoom,
+        notifyOwnerJoinRequest,
+        notifyRequestDecided,
+        _state: { roomMembers, roomState, roomOwnerIds, roomVisibility, persistenceState, inFlightRemovals }
     };
 }

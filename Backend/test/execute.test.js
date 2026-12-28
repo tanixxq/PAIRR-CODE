@@ -197,22 +197,41 @@ test("executeController returns structured status codes for AppError and hides u
         }
     });
 
-    const badReq = createExecuteController(async () => {
-        throw new AppError("Unsupported language: perl", 400, {
-            errorType: "validation_error",
-            expose: true
-        });
+    const badReq = createExecuteController({
+        async executeInRoom() {
+            throw new AppError("Unsupported language: perl", 400, {
+                errorType: "validation_error",
+                expose: true
+            });
+        }
     });
     const res1 = mockRes();
-    await badReq({ body: { language: "perl", code: "1" } }, res1);
+    await badReq({ userId: "u1", body: { roomCode: "ROOM1", language: "perl", code: "1" } }, res1);
     assert.equal(res1.statusCode, 400);
     assert.equal(res1.body.errorType, "validation_error");
 
-    const boom = createExecuteController(async () => {
-        throw new Error("secret internal stack");
+    const conflictReq = createExecuteController({
+        async executeInRoom() {
+            const err = new AppError("alice is already running code in this room.", 409, {
+                errorType: "execution_in_progress",
+                expose: true
+            });
+            err.activeRun = { runId: "r-1", startedBy: { userId: "u2", username: "alice" } };
+            throw err;
+        }
+    });
+    const resConflict = mockRes();
+    await conflictReq({ userId: "u1", body: { roomCode: "ROOM1", language: "python", code: "print(1)" } }, resConflict);
+    assert.equal(resConflict.statusCode, 409);
+    assert.equal(resConflict.body.activeRun.runId, "r-1");
+
+    const boom = createExecuteController({
+        async executeInRoom() {
+            throw new Error("secret internal stack");
+        }
     });
     const res2 = mockRes();
-    await boom({ body: { language: "python", code: "1" } }, res2);
+    await boom({ userId: "u1", body: { roomCode: "ROOM1", language: "python", code: "1" } }, res2);
     assert.equal(res2.statusCode, 500);
     assert.equal(res2.body.message, "Execution failed");
 });

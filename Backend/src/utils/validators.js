@@ -130,3 +130,33 @@ export function validateRoomCodeInput(roomCode) {
 
     return clean;
 }
+
+export function validateVisibility(visibility) {
+    if (visibility === undefined || visibility === null || visibility === "") {
+        return "public";
+    }
+    if (visibility !== "public" && visibility !== "private") {
+        throw new AppError("Visibility must be 'public' or 'private'", 400, {
+            errorType: "validation_error",
+            expose: true
+        });
+    }
+    return visibility;
+}
+
+export function validateUserIdParam(userId) {
+    if (typeof userId !== "string") {
+        throw new AppError("Invalid user ID", 400, {
+            errorType: "validation_error",
+            expose: true
+        });
+    }
+    const clean = userId.trim();
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(clean)) {
+        throw new AppError("Invalid user ID", 400, {
+            errorType: "validation_error",
+            expose: true
+        });
+    }
+    return clean;
+}

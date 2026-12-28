@@ -109,7 +109,7 @@ test("hydrates persisted code/language on join and survives simulated server res
         const init1Promise = waitEvt(c1, "init-state");
         c1.emit("join-room", "PERSIST1");
         const init1 = await init1Promise;
-        assert.deepEqual(init1, { code: "print('saved')", language: "python" });
+        assert.deepEqual(init1, { code: "print('saved')", language: "python", visibility: "public" });
 
         c1.emit("code-change", { roomCode: "PERSIST1", code: "console.log('v2')" });
         c1.emit("language-change", { roomCode: "PERSIST1", language: "javascript" });
@@ -128,7 +128,7 @@ test("hydrates persisted code/language on join and survives simulated server res
         const init2Promise = waitEvt(c2, "init-state");
         c2.emit("join-room", "PERSIST1");
         const init2 = await init2Promise;
-        assert.deepEqual(init2, { code: "console.log('v2')", language: "javascript" });
+        assert.deepEqual(init2, { code: "console.log('v2')", language: "javascript", visibility: "public" });
 
         // Legitimately empty code is also persisted and hydrated via init-state
         c2.emit("code-change", { roomCode: "PERSIST1", code: "" });
@@ -328,11 +328,60 @@ test("username-updated propagates across multiple tabs for the same user", async
         const updatedP = waitEvt(tab2, "room-users");
         tab1.emit("username-updated");
         const list = await updatedP;
-        assert.equal(list.length, 2);
-        assert.ok(list.every((u) => u.username === "owner_renamed"));
+        // Grouped by unique userId -> 1 entry with 2 active sessions
+        assert.equal(list.length, 1);
+        assert.equal(list[0].username, "owner_renamed");
+        assert.equal(list[0].sessionCount, 2);
+        assert.equal(list[0].isOwner, true);
     } finally {
         tab1.disconnect();
         tab2.disconnect();
+        await new Promise((r) => io.close(r));
+    }
+});
+
+test("typing-start is deduplicated per socket and cleared cleanly on stop or disconnect", async () => {
+    const db = createDbFixture();
+    const server = http.createServer();
+    const { io } = attachSocketServer(server, {
+        jwtSecret: TEST_SECRET,
+        RoomModel: db.RoomModel,
+        UserModel: db.UserModel,
+        getAllowedOrigins: () => ["http://localhost:5173"],
+        logger: silentLogger
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const sign = (id) => jwt.sign({ id }, TEST_SECRET, { expiresIn: "1h" });
+
+    const owner = ioClient(url, { auth: { token: sign("owner-1") }, transports: ["websocket"], reconnection: false });
+    const alice = ioClient(url, { auth: { token: sign("member-1") }, transports: ["websocket"], reconnection: false });
+
+    try {
+        await Promise.all([waitEvt(owner, "connect"), waitEvt(alice, "connect")]);
+        const j1 = waitEvt(owner, "room-users"); owner.emit("join-room", "PERSIST1"); await j1;
+        const j2 = waitEvt(alice, "room-users"); alice.emit("join-room", "PERSIST1"); await j2;
+
+        const starts = [];
+        const stops = [];
+        owner.on("typing-start", (id) => starts.push(id));
+        owner.on("typing-stop", (id) => stops.push(id));
+
+        const aliceId = alice.id;
+        // Repeated typing-start from same socket broadcasts only ONCE
+        alice.emit("typing-start", "PERSIST1");
+        alice.emit("typing-start", "PERSIST1");
+        alice.emit("typing-start", "PERSIST1");
+        await new Promise((r) => setTimeout(r, 60));
+        assert.deepEqual(starts, [aliceId]);
+
+        // Disconnect clears typing state and broadcasts typing-stop ONCE
+        alice.disconnect();
+        await new Promise((r) => setTimeout(r, 60));
+        assert.deepEqual(stops, [aliceId]);
+    } finally {
+        owner.disconnect();
+        alice.disconnect();
         await new Promise((r) => io.close(r));
     }
 });
