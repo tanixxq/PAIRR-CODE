@@ -30,7 +30,14 @@ export const createRoom = async ({ name, userId }) => {
 };
 
 export const joinRoom = async ({ roomCode, userId }) => {
-    const room = await Room.findOne({ roomCode });
+    const normalizedCode =
+        typeof roomCode === "string" ? roomCode.trim().toUpperCase() : "";
+
+    if (!normalizedCode) {
+        throw new Error("Room code is required");
+    }
+
+    const room = await Room.findOne({ roomCode: normalizedCode });
 
     if (!room) {
         throw new Error("Room not found");

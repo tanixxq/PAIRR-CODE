@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useParams, Link } from "react-router-dom";
+import { useParams, useNavigate, Link } from "react-router-dom";
 import { useSocket } from "../Hooks/useSocket.js";
 import Editor from "@monaco-editor/react";
 import "./RoomEditor.css";
 import axios from "axios";
 import { API_URL } from "../config.js";
-import { useAuth } from "../Context/authContext.jsx";
+import { useAuth } from "../Hooks/useAuth.js";
 
 const AVATAR_COLORS = [
   "#5EEAD4",
@@ -38,7 +38,9 @@ function colorForId(id) {
 }
 
 function RoomEditor() {
-  const { roomCode } = useParams();
+  const { roomCode: rawRoomCode } = useParams();
+  const roomCode = (rawRoomCode || "").trim().toUpperCase();
+  const navigate = useNavigate();
   const { token } = useAuth();
   const socketRef = useSocket(token);
 
@@ -50,6 +52,7 @@ function RoomEditor() {
   const [typingUsers, setTypingUsers] = useState([]);
   const [copied, setCopied] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [myId, setMyId] = useState(null);
   const [language, setLanguage] = useState("javascript");
   const [output, setOutput] = useState(null);
   const [input, setInput] = useState("");
@@ -70,28 +73,36 @@ function RoomEditor() {
 
     const handleConnect = () => {
       setConnected(true);
+      setMyId(socket.id || null);
       socket.emit("join-room", roomCode);
     };
 
     const handleDisconnect = () => {
       setConnected(false);
+      setMyId(null);
+      setTypingUsers([]);
     };
 
     const handleRoomUsers = (userList) => {
-      console.log("ROOM USERS:", userList);
-  
       setUsers(userList);
-  
-      const socketId = socketRef.current?.id;
-  
+
       const me = userList.find(
-          (user) => user.socketId === socketId
+        (user) => user.socketId === socket.id
       );
-  
+
       if (me) {
-          setUsername(me.username);
+        setUsername(me.username);
       }
-  };
+    };
+
+    const handleRoomAccessDenied = (payload) => {
+      navigate("/dashboard", {
+        replace: true,
+        state: {
+          notice: payload?.reason || "You don't have access to this room."
+        }
+      });
+    };
 
     const handleInitState = ({ code, language: lang }) => {
       const editor = editorRef.current;
@@ -144,16 +155,20 @@ function RoomEditor() {
     };
 
     const handleMemberRemoved = () => {
-      console.log("🚫 You were removed from the room");
-  
       socket.disconnect();
-  
-      window.location.href = "/dashboard";
-  };
+
+      navigate("/dashboard", {
+        replace: true,
+        state: {
+          notice: "You were removed from the room."
+        }
+      });
+    };
 
     socket.on("connect", handleConnect);
     socket.on("disconnect", handleDisconnect);
     socket.on("room-users", handleRoomUsers);
+    socket.on("room-access-denied", handleRoomAccessDenied);
     socket.on("init-state", handleInitState);
     socket.on("code-change", handleCodeChange);
     socket.on("language-change", handleLanguageChange);
@@ -166,9 +181,16 @@ function RoomEditor() {
     }
 
     return () => {
+      if (socket.connected) {
+        socket.emit("leave-room");
+      }
+
+      clearTimeout(typingTimeoutRef.current);
+
       socket.off("connect", handleConnect);
       socket.off("disconnect", handleDisconnect);
       socket.off("room-users", handleRoomUsers);
+      socket.off("room-access-denied", handleRoomAccessDenied);
       socket.off("init-state", handleInitState);
       socket.off("code-change", handleCodeChange);
       socket.off("language-change", handleLanguageChange);
@@ -176,7 +198,7 @@ function RoomEditor() {
       socket.off("typing-stop", handleTypingStop);
       socket.off("member-removed", handleMemberRemoved);
     };
-  }, [roomCode, socketRef]);
+  }, [roomCode, socketRef, navigate]);
 
   // =========================
   // EDITOR
@@ -187,7 +209,7 @@ function RoomEditor() {
   };
 
   const handleEditorChange = (value) => {
-    if (isRemoteUpdate.current) return;
+    if (isRemoteUpdate.current || typeof value !== "string") return;
 
     const socket = socketRef.current;
 
@@ -368,8 +390,6 @@ const handleSaveUsername = async () => {
   // =========================
   // USERS
   // =========================
-
-  const myId = socketRef.current?.id;
 
   const sortedUsers = useMemo(
     () =>
