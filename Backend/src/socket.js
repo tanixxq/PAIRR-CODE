@@ -524,10 +524,16 @@ export function attachSocketServer(
                 const user = await UserModel.findById(socket.data.userId);
                 if (!user || !socket.connected) return;
 
-                socket.data.username = user.username;
+                const affectedRooms = new Set();
+                for (const s of io.sockets.sockets.values()) {
+                    if (s.data.userId === socket.data.userId) {
+                        s.data.username = user.username;
+                        const roomCode = getAuthorizedRoom(s);
+                        if (roomCode) affectedRooms.add(roomCode);
+                    }
+                }
 
-                const roomCode = getAuthorizedRoom(socket);
-                if (roomCode) {
+                for (const roomCode of affectedRooms) {
                     io.to(roomCode).emit("room-users", getRoomList(roomCode));
                 }
             })

@@ -301,3 +301,38 @@ test("computeMinimalTextDiff computes minimal prefix/suffix edits accurately", (
         text: "new"
     });
 });
+
+test("username-updated propagates across multiple tabs for the same user", async () => {
+    const db = createDbFixture();
+    const server = http.createServer();
+    const { io } = attachSocketServer(server, {
+        jwtSecret: TEST_SECRET,
+        RoomModel: db.RoomModel,
+        UserModel: db.UserModel,
+        getAllowedOrigins: () => ["http://localhost:5173"],
+        logger: silentLogger
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const token = jwt.sign({ id: "owner-1" }, TEST_SECRET, { expiresIn: "1h" });
+
+    const tab1 = ioClient(url, { auth: { token }, transports: ["websocket"], reconnection: false });
+    const tab2 = ioClient(url, { auth: { token }, transports: ["websocket"], reconnection: false });
+
+    try {
+        await Promise.all([waitEvt(tab1, "connect"), waitEvt(tab2, "connect")]);
+        const j1 = waitEvt(tab1, "room-users"); tab1.emit("join-room", "PERSIST1"); await j1;
+        const j2 = waitEvt(tab2, "room-users"); tab2.emit("join-room", "PERSIST1"); await j2;
+
+        db.users.get("owner-1").username = "owner_renamed";
+        const updatedP = waitEvt(tab2, "room-users");
+        tab1.emit("username-updated");
+        const list = await updatedP;
+        assert.equal(list.length, 2);
+        assert.ok(list.every((u) => u.username === "owner_renamed"));
+    } finally {
+        tab1.disconnect();
+        tab2.disconnect();
+        await new Promise((r) => io.close(r));
+    }
+});

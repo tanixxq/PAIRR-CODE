@@ -17,6 +17,18 @@ function Dashboard() {
   const [joinError, setJoinError] = useState("");
   const [isCreating, setIsCreating] = useState(false);
   const [isJoining, setIsJoining] = useState(false);
+  const [copiedCreated, setCopiedCreated] = useState(false);
+
+  const handleCopyCreated = async () => {
+    if (!createdRoom?.roomCode) return;
+    try {
+      await navigator.clipboard.writeText(createdRoom.roomCode);
+      setCopiedCreated(true);
+      setTimeout(() => setCopiedCreated(false), 1500);
+    } catch {
+      // Clipboard may be unavailable in insecure contexts.
+    }
+  };
 
   const handleCreate = async (e) => {
     e.preventDefault();
@@ -70,9 +82,11 @@ function Dashboard() {
             {!createdRoom ? (
               <form onSubmit={handleCreate} className="panel-form">
                 <div className="panel-field">
-                  <label>Room name</label>
+                  <label htmlFor="create-room-name">Room name</label>
                   <input
+                    id="create-room-name"
                     type="text"
+                    maxLength={60}
                     placeholder="e.g. LeetCode grind"
                     value={roomName}
                     onChange={(e) => setRoomName(e.target.value)}
@@ -87,12 +101,22 @@ function Dashboard() {
               <div className="room-result">
                 <p className="room-result__label">Room code</p>
                 <p className="room-result__code">{createdRoom.roomCode}</p>
-                <button
-                  className="panel-submit panel-submit--a"
-                  onClick={() => navigate(`/room/${createdRoom.roomCode}`)}
-                >
-                  Enter room →
-                </button>
+                <div style={{ display: "flex", gap: "8px", justifyContent: "center" }}>
+                  <button
+                    type="button"
+                    className="dashboard-nav__logout"
+                    onClick={handleCopyCreated}
+                  >
+                    {copiedCreated ? "Copied!" : "Copy code"}
+                  </button>
+                  <button
+                    className="panel-submit panel-submit--a"
+                    style={{ marginTop: 0 }}
+                    onClick={() => navigate(`/room/${createdRoom.roomCode}`)}
+                  >
+                    Enter room →
+                  </button>
+                </div>
               </div>
             )}
           </section>
@@ -103,10 +127,12 @@ function Dashboard() {
 
             <form onSubmit={handleJoin} className="panel-form">
               <div className="panel-field">
-                <label>Room code</label>
+                <label htmlFor="join-room-code">Room code</label>
                 <input
+                  id="join-room-code"
                   type="text"
-                  placeholder="X7K92"
+                  maxLength={16}
+                  placeholder="X7K92A"
                   value={joinCode}
                   onChange={(e) => setJoinCode(e.target.value)}
                   className="room-code-input"

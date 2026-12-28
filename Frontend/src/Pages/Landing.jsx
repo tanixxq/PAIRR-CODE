@@ -85,8 +85,8 @@ function Landing() {
           </h1>
           <p className="hero-sub">
             PAIRCODE is a browser-based editor where you and a teammate write,
-            run, and debug code in the same session — live cursors, shared
-            files, one room code to join.
+            run, and debug code in the same session — shared code, synced
+            languages, custom input, and live room presence.
           </p>
           <div className="hero-actions">
             <Link to="/register" className="btn btn--a">Start a session</Link>

@@ -127,68 +127,44 @@ test("concurrent cold executions deduplicate /languages fetch and pass configure
     assert.ok(lastPostConfig.config.timeout > 0 && lastPostConfig.config.timeout <= 10000);
 });
 
-test("POST submission does NOT retry on timeout or 429, and retries once on 503", async () => {
-    // Timeout -> no retry (avoids duplicate submissions)
-    let timeoutAttempts = 0;
-    const timeoutService = createExecutionService({
-        httpClient: {
-            async get() {
-                return { data: SAMPLE_LANGUAGES };
+test("POST submission NEVER retries on ambiguous failures (timeout, 429, 502, 503, 504, ECONNRESET) and retries once on ECONNREFUSED", async () => {
+    const nonRetryableCases = [
+        { label: "timeout", makeErr: () => Object.assign(new Error("timeout"), { code: "ECONNABORTED" }), expectedStatus: 504, expectedType: "infrastructure_timeout" },
+        { label: "429", makeErr: () => Object.assign(new Error("too many"), { response: { status: 429 } }), expectedStatus: 429, expectedType: "rate_limit" },
+        { label: "502", makeErr: () => Object.assign(new Error("bad gateway"), { response: { status: 502 } }), expectedStatus: 503, expectedType: "infrastructure" },
+        { label: "503", makeErr: () => Object.assign(new Error("unavailable"), { response: { status: 503 } }), expectedStatus: 503, expectedType: "infrastructure" },
+        { label: "504", makeErr: () => Object.assign(new Error("gateway timeout"), { response: { status: 504 } }), expectedStatus: 503, expectedType: "infrastructure" },
+        { label: "ECONNRESET", makeErr: () => Object.assign(new Error("reset"), { code: "ECONNRESET" }), expectedStatus: 503, expectedType: "infrastructure" }
+    ];
+
+    for (const c of nonRetryableCases) {
+        let attempts = 0;
+        const svc = createExecutionService({
+            httpClient: {
+                async get() { return { data: SAMPLE_LANGUAGES }; },
+                async post() { attempts += 1; throw c.makeErr(); }
             },
-            async post() {
-                timeoutAttempts += 1;
-                const err = new Error("timeout exceeded");
-                err.code = "ECONNABORTED";
-                throw err;
-            }
-        },
-        sleepFn: async () => {},
-        logger: silentLogger
-    });
+            sleepFn: async () => {},
+            logger: silentLogger
+        });
 
-    await assert.rejects(
-        () => timeoutService.executeCode({ language: "python", code: "while True: pass" }),
-        (err) => err instanceof AppError && err.statusCode === 504 && err.errorType === "infrastructure_timeout"
-    );
-    assert.equal(timeoutAttempts, 1);
+        await assert.rejects(
+            () => svc.executeCode({ language: "python", code: "print(1)" }),
+            (err) => err instanceof AppError && err.statusCode === c.expectedStatus && err.errorType === c.expectedType,
+            `Failed for case ${c.label}`
+        );
+        assert.equal(attempts, 1, `POST must not retry on ${c.label}`);
+    }
 
-    // 429 -> no retry
-    let rateAttempts = 0;
-    const rateService = createExecutionService({
-        httpClient: {
-            async get() {
-                return { data: SAMPLE_LANGUAGES };
-            },
-            async post() {
-                rateAttempts += 1;
-                const err = new Error("too many");
-                err.response = { status: 429 };
-                throw err;
-            }
-        },
-        sleepFn: async () => {},
-        logger: silentLogger
-    });
-
-    await assert.rejects(
-        () => rateService.executeCode({ language: "python", code: "print(1)" }),
-        (err) => err instanceof AppError && err.statusCode === 429 && err.errorType === "rate_limit"
-    );
-    assert.equal(rateAttempts, 1);
-
-    // 503 -> retries once and succeeds
-    let transientAttempts = 0;
+    // Connection refused (request definitely never reached Judge0) -> retries once and succeeds
+    let refusedAttempts = 0;
     const retryService = createExecutionService({
         httpClient: {
-            async get() {
-                return { data: SAMPLE_LANGUAGES };
-            },
+            async get() { return { data: SAMPLE_LANGUAGES }; },
             async post() {
-                transientAttempts += 1;
-                if (transientAttempts === 1) {
-                    const err = new Error("bad gateway");
-                    err.response = { status: 503 };
-                    throw err;
+                refusedAttempts += 1;
+                if (refusedAttempts === 1) {
+                    throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
                 }
                 return {
                     data: {
@@ -203,7 +179,7 @@ test("POST submission does NOT retry on timeout or 429, and retries once on 503"
     });
 
     const ok = await retryService.executeCode({ language: "python", code: "print('ok')" });
-    assert.equal(transientAttempts, 2);
+    assert.equal(refusedAttempts, 2);
     assert.equal(ok.stdout, "ok");
 });
 

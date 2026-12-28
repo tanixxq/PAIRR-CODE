@@ -65,13 +65,13 @@ export function AuthProvider({ children }) {
       .catch((error) => {
         if (cancelled) return;
         const status = error?.response?.status;
-        if (status === 401 || status === 403) {
+        if (status === 401) {
           logout(
             error.response?.data?.message ||
               "Your session has expired. Please log in again."
           );
         } else {
-          // Temporary network / cold-start error: preserve token for retry.
+          // Temporary network / cold-start / non-auth error: preserve valid session.
           setAuthStatus("error");
         }
       });

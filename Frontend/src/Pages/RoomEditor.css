@@ -663,9 +663,44 @@
   }
 }
 
+.mobile-users-toggle {
+  display: none;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.room-username__error {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--danger);
+}
+
 @media (max-width: 520px) {
+  .room-body {
+    position: relative;
+  }
+
+  .mobile-users-toggle {
+    display: inline-block;
+  }
+
   .room-sidebar {
     display: none;
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 220px;
+    background: var(--surface);
+    z-index: 20;
+    box-shadow: 4px 0 20px rgba(0, 0, 0, 0.5);
+  }
+
+  .room-sidebar--open {
+    display: block;
   }
 
   .room-nav__title {

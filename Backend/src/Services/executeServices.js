@@ -34,6 +34,13 @@ const RETRYABLE_NETWORK_CODES = new Set([
     "EAI_AGAIN"
 ]);
 
+// Errors where the TCP request definitely never reached the Judge0 server.
+const SAFE_SUBMIT_RETRY_CODES = new Set([
+    "ECONNREFUSED",
+    "ENOTFOUND",
+    "EAI_AGAIN"
+]);
+
 const RETRYABLE_STATUS_CODES = new Set([502, 503, 504]);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -68,13 +75,13 @@ function isRetryableLanguageError(error) {
     return !error?.response && RETRYABLE_NETWORK_CODES.has(error?.code);
 }
 
-// Non-idempotent submission POST: NEVER retry on timeouts (the program may
-// already be running on Judge0) or 4xx/429 responses.
+// Non-idempotent submission POST: NEVER retry on timeouts, ECONNRESET, HTTP
+// 5xx (502/503/504), or 4xx/429 because the provider may have already accepted
+// and begun executing the submission. Only retry when the connection was
+// definitely never established.
 function isRetryableSubmitError(error) {
-    if (isTimeoutError(error)) return false;
-    const status = error?.response?.status;
-    if (status) return RETRYABLE_STATUS_CODES.has(status);
-    return !error?.response && RETRYABLE_NETWORK_CODES.has(error?.code);
+    if (isTimeoutError(error) || error?.response) return false;
+    return SAFE_SUBMIT_RETRY_CODES.has(error?.code);
 }
 
 export function classifyJudge0Status(status) {

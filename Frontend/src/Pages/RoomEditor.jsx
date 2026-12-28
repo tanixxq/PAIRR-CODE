@@ -123,6 +123,8 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
   const [username, setUsername] = useState("");
   const [editingUsername, setEditingUsername] = useState(false);
   const [usernameInput, setUsernameInput] = useState("");
+  const [usernameError, setUsernameError] = useState("");
+  const [mobileUsersOpen, setMobileUsersOpen] = useState(false);
 
   // =========================
   // SOCKET EVENTS
@@ -358,28 +360,31 @@ function RoomEditorSession({ roomCode, socketRef, logout }) {
 
   const startEditingUsername = () => {
     setUsernameInput(username);
+    setUsernameError("");
     setEditingUsername(true);
-};
+  };
 
-const handleSaveUsername = async () => {
-  try {
+  const cancelEditingUsername = () => {
+    setUsernameError("");
+    setEditingUsername(false);
+  };
+
+  const handleSaveUsername = async () => {
+    setUsernameError("");
+    try {
       const response = await apiClient.patch("/auth/username", {
         username: usernameInput
       });
 
       setUsername(response.data.user.username);
-
       socketRef.current?.emit("username-updated");
-
       setEditingUsername(false);
-
-  } catch (error) {
-      console.error(
-          "Failed to update username:",
-          error.response?.data || error.message
+    } catch (error) {
+      setUsernameError(
+        error.response?.data?.message || "Failed to update username."
       );
-  }
-};
+    }
+  };
 
   
 
@@ -518,6 +523,7 @@ const handleSaveUsername = async () => {
           <Link
             to="/dashboard"
             className="room-nav__back"
+            aria-label="Back to dashboard"
           >
             ←
           </Link>
@@ -529,6 +535,7 @@ const handleSaveUsername = async () => {
           <button
             className="room-code-pill"
             onClick={handleCopy}
+            aria-label={`Copy room code ${roomCode}`}
           >
             {roomCode}
 
@@ -554,6 +561,16 @@ const handleSaveUsername = async () => {
               ? "Connected"
               : "Connecting…"}
           </span>
+
+          <button
+            type="button"
+            className="mobile-users-toggle"
+            onClick={() => setMobileUsersOpen((open) => !open)}
+            aria-expanded={mobileUsersOpen}
+            aria-controls="room-sidebar"
+          >
+            Users ({users.length})
+          </button>
 
           <div className="avatar-stack">
 
@@ -597,7 +614,10 @@ const handleSaveUsername = async () => {
 
         {/* SIDEBAR */}
 
-        <aside className="room-sidebar">
+        <aside
+          id="room-sidebar"
+          className={`room-sidebar ${mobileUsersOpen ? "room-sidebar--open" : ""}`}
+        >
 
           <p className="room-sidebar__label">
             In this room · {users.length}
@@ -605,23 +625,44 @@ const handleSaveUsername = async () => {
 
           <div className="room-username">
   {editingUsername ? (
-    <div className="room-username__edit">
-      <input
-        className="room-username__input"
-        value={usernameInput}
-        onChange={(e) =>
-          setUsernameInput(e.target.value)
-        }
-        autoFocus
-        maxLength={20}
-      />
+    <div>
+      <div className="room-username__edit">
+        <input
+          className="room-username__input"
+          aria-label="New username"
+          value={usernameInput}
+          onChange={(e) =>
+            setUsernameInput(e.target.value)
+          }
+          onKeyDown={(e) => {
+            if (e.key === "Enter") handleSaveUsername();
+            if (e.key === "Escape") cancelEditingUsername();
+          }}
+          autoFocus
+          maxLength={20}
+        />
 
-      <button
-        className="room-username__save"
-        onClick={handleSaveUsername}
-      >
-        Save
-      </button>
+        <button
+          type="button"
+          className="room-username__save"
+          onClick={handleSaveUsername}
+        >
+          Save
+        </button>
+
+        <button
+          type="button"
+          className="room-username__save"
+          onClick={cancelEditingUsername}
+        >
+          Cancel
+        </button>
+      </div>
+      {usernameError && (
+        <p className="room-username__error" role="alert">
+          {usernameError}
+        </p>
+      )}
     </div>
   ) : (
     <div className="room-username__display">
@@ -766,6 +807,7 @@ const handleSaveUsername = async () => {
 
               <select
                 className="language-select"
+                aria-label="Programming language"
                 value={language}
                 onChange={
                   handleLanguageChange
@@ -873,6 +915,7 @@ const handleSaveUsername = async () => {
 
                 <textarea
                   className="input-panel__textarea"
+                  aria-label="Program standard input"
                   value={input}
                   onChange={(e) =>
                     setInput(e.target.value)
