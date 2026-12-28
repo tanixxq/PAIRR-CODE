@@ -25,7 +25,31 @@ const LANGUAGES = [
   { id: "go", label: "Go" }
 ];
 
-const RUN_TIMEOUT_MS = 15000;
+const RUN_TIMEOUT_MS = 22000;
+
+function formatExecutionTitle(output) {
+  if (!output) return "";
+  if (output.exitCode === 0) {
+    return output.status || "Ran successfully";
+  }
+  switch (output.errorType) {
+    case "compile_error":
+      return output.status || "Compilation Error";
+    case "timeout":
+      return output.status || "Time Limit Exceeded";
+    case "memory_limit":
+      return output.status || "Memory Limit Exceeded";
+    case "rate_limit":
+      return "Rate limit reached";
+    case "infrastructure":
+    case "infrastructure_timeout":
+      return "Execution service unavailable";
+    case "runtime_error":
+      return output.status || "Runtime Error";
+    default:
+      return output.status || "Execution failed";
+  }
+}
 
 function colorForId(id) {
   let hash = 0;
@@ -47,6 +71,7 @@ function RoomEditor() {
   const editorRef = useRef(null);
   const isRemoteUpdate = useRef(false);
   const typingTimeoutRef = useRef(null);
+  const isRunningRef = useRef(false);
 
   const [users, setUsers] = useState([]);
   const [typingUsers, setTypingUsers] = useState([]);
@@ -309,6 +334,8 @@ const handleSaveUsername = async () => {
   // =========================
 
   const handleRun = async () => {
+    if (isRunningRef.current) return;
+
     const editor = editorRef.current;
 
     if (!editor) {
@@ -324,12 +351,18 @@ const handleSaveUsername = async () => {
       setOutput({
         stdout: "",
         stderr: "Write some code first.",
+        compileOutput: "",
+        status: "Validation error",
+        errorType: "validation_error",
+        time: null,
+        memory: null,
         exitCode: 1
       });
 
       return;
     }
 
+    isRunningRef.current = true;
     setIsRunning(true);
     setPanelOpen(true);
     setOutput(null);
@@ -350,39 +383,50 @@ const handleSaveUsername = async () => {
         }
       );
 
-      console.log(
-        "EXECUTE RESPONSE:",
-        res.data
-      );
-
       setOutput({
         stdout: res.data.stdout || "",
         stderr: res.data.stderr || "",
+        compileOutput: res.data.compileOutput || "",
+        status: res.data.status || (res.data.exitCode === 0 ? "Accepted" : "Execution failed"),
+        errorType: res.data.errorType || (res.data.exitCode === 0 ? "none" : "runtime_error"),
+        time: res.data.time ?? null,
+        memory: res.data.memory ?? null,
         exitCode: res.data.exitCode
       });
 
     } catch (error) {
-      console.error(
-        "Execution error:",
-        error
-      );
-
       const timedOut =
         error.code === "ECONNABORTED" ||
         /timeout/i.test(error.message || "");
+      const status = error.response?.status;
+      const errorType =
+        error.response?.data?.errorType ||
+        (timedOut
+          ? "infrastructure_timeout"
+          : status === 429
+            ? "rate_limit"
+            : status >= 500 || !error.response
+              ? "infrastructure"
+              : "validation_error");
 
       setOutput({
         stdout: "",
         stderr: timedOut
-          ? `Execution timed out after ${
+          ? `Execution request timed out after ${
               RUN_TIMEOUT_MS / 1000
-            }s — check for an infinite loop.`
+            }s. The runner service may be busy — please try again.`
           : error.response?.data?.message ||
             "Execution failed",
+        compileOutput: "",
+        status: timedOut ? "Request timed out" : undefined,
+        errorType,
+        time: null,
+        memory: null,
         exitCode: 1
       });
 
     } finally {
+      isRunningRef.current = false;
       setIsRunning(false);
     }
   };
@@ -650,6 +694,15 @@ const handleSaveUsername = async () => {
 
             </button>
 
+            <button
+              type="button"
+              className={`io-toggle-button ${panelOpen ? "io-toggle-button--active" : ""}`}
+              onClick={() => setPanelOpen((open) => !open)}
+              aria-expanded={panelOpen}
+            >
+              {panelOpen ? "Hide I/O" : "Input / Output"}
+            </button>
+
             <div className="language-select-wrapper">
 
               <span
@@ -799,6 +852,14 @@ const handleSaveUsername = async () => {
                     Output
                   </span>
 
+                  {output && (output.time !== null || output.memory !== null) && (
+                    <span className="output-panel__meta">
+                      {output.time !== null ? `${output.time}s` : ""}
+                      {output.time !== null && output.memory !== null ? " · " : ""}
+                      {output.memory !== null ? `${output.memory} KB` : ""}
+                    </span>
+                  )}
+
                   <button
                     className="output-panel__close"
                     onClick={() =>
@@ -819,41 +880,49 @@ const handleSaveUsername = async () => {
                     className={`output-panel__result ${
                       output.exitCode === 0
                         ? "output-panel__result--ok"
-                        : "output-panel__result--error"
+                        : output.errorType === "infrastructure" ||
+                            output.errorType === "infrastructure_timeout" ||
+                            output.errorType === "rate_limit"
+                          ? "output-panel__result--warn"
+                          : "output-panel__result--error"
                     }`}
                   >
 
                     <span className="output-panel__result-icon">
                       {output.exitCode === 0
                         ? "✓"
-                        : "✕"}
+                        : output.errorType === "infrastructure" ||
+                            output.errorType === "infrastructure_timeout" ||
+                            output.errorType === "rate_limit"
+                          ? "!"
+                          : "✕"}
                     </span>
 
                     <div className="output-panel__result-content">
 
                       <span className="output-panel__result-text">
-                        {output.exitCode === 0
-                          ? "Ran successfully"
-                          : "Execution failed"}
+                        {formatExecutionTitle(output)}
                       </span>
 
-                      {output.exitCode === 0 &&
-                        output.stdout && (
-
+                      {output.stdout && (
+                        <div className="output-panel__stream">
+                          <span className="output-panel__stream-label">stdout</span>
                           <pre className="output-panel__stdout">
                             {output.stdout}
                           </pre>
+                        </div>
+                      )}
 
-                        )}
-
-                      {output.exitCode !== 0 &&
-                        output.stderr && (
-
-                          <span className="output-panel__error-message">
-                            {output.stderr}
+                      {output.stderr && (
+                        <div className="output-panel__stream">
+                          <span className="output-panel__stream-label">
+                            {output.errorType === "compile_error" ? "compiler" : "stderr"}
                           </span>
-
-                        )}
+                          <pre className="output-panel__error-message">
+                            {output.stderr}
+                          </pre>
+                        </div>
+                      )}
 
                     </div>
 
