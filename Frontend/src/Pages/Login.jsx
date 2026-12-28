@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import axios from "axios";
 import { API_URL } from "../config.js";
-import { useAuth } from "../Context/authContext.jsx";
+import { useAuth } from "../Hooks/useAuth.js";
 import "./Login.css";
 
 function Login() {

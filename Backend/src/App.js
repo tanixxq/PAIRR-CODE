@@ -3,16 +3,15 @@ import cors from "cors";
 import authRoutes from "./Routes/authRoutes.js";
 import roomRoutes from "./Routes/roomRoutes.js";
 import executeRoutes from "./Routes/executeRoutes.js";
-
+import { createCorsOriginHandler, parseAllowedOrigins } from "./config/env.js";
 
 const app = express();
 
-const allowedOrigin =
-    process.env.FRONTEND_URL || "http://localhost:5173";
-
-app.use(cors({
-    origin: allowedOrigin
-}));
+app.use(
+    cors({
+        origin: createCorsOriginHandler(parseAllowedOrigins)
+    })
+);
 
 app.use(express.json());
 

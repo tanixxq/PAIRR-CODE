@@ -1,5 +1,5 @@
 import { Navigate } from "react-router-dom";
-import { useAuth } from "../Context/authContext.jsx";
+import { useAuth } from "../Hooks/useAuth.js";
 
 function ProtectedRoute({ children }) {
   const { isLoggedIn } = useAuth();

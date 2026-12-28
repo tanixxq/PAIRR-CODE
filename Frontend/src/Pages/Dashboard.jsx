@@ -1,13 +1,15 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useLocation } from "react-router-dom";
 import axios from "axios";
 import { API_URL } from "../config.js";
-import { useAuth } from "../Context/authContext.jsx";
+import { useAuth } from "../Hooks/useAuth.js";
 import "./Dashboard.css";
 
 function Dashboard() {
   const { token, logout } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const notice = location.state?.notice || "";
 
   const [roomName, setRoomName] = useState("");
   const [joinCode, setJoinCode] = useState("");
@@ -67,6 +69,7 @@ function Dashboard() {
       <main className="dashboard-main">
         <h1>Your workspace</h1>
         <p className="dashboard-sub">Create a room to start a session, or join one with a code.</p>
+        {notice && <p className="panel-error" role="alert" style={{ marginBottom: "20px" }}>⚠️ {notice}</p>}
 
         <div className="panel-grid">
           <section className="panel panel--a">
