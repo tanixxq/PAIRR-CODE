@@ -5,6 +5,7 @@ import Editor from "@monaco-editor/react";
 import "./RoomEditor.css";
 import { apiClient } from "../api/client.js";
 import { useAuth } from "../Hooks/useAuth.js";
+import { computeMinimalTextDiff } from "../utils/textDiff.js";
 
 const AVATAR_COLORS = [
   "#5EEAD4",
@@ -60,17 +61,54 @@ function colorForId(id) {
   return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length];
 }
 
-function RoomEditor() {
-  const { roomCode: rawRoomCode } = useParams();
-  const roomCode = (rawRoomCode || "").trim().toUpperCase();
+function applyRemoteCode(editor, nextCode, isRemoteUpdateRef) {
+  if (!editor || typeof nextCode !== "string") return;
+
+  const model = editor.getModel?.();
+  if (!model) {
+    if (editor.getValue() === nextCode) return;
+    isRemoteUpdateRef.current = true;
+    editor.setValue(nextCode);
+    isRemoteUpdateRef.current = false;
+    return;
+  }
+
+  const current = model.getValue();
+  const diff = computeMinimalTextDiff(current, nextCode);
+  if (!diff) return;
+
+  const startPos = model.getPositionAt(diff.startOffset);
+  const endPos = model.getPositionAt(diff.endOffset);
+  const savedSelections = editor.getSelections?.();
+
+  isRemoteUpdateRef.current = true;
+  editor.executeEdits(
+    "remote-sync",
+    [
+      {
+        range: {
+          startLineNumber: startPos.lineNumber,
+          startColumn: startPos.column,
+          endLineNumber: endPos.lineNumber,
+          endColumn: endPos.column
+        },
+        text: diff.text,
+        forceMoveMarkers: false
+      }
+    ],
+    savedSelections || undefined
+  );
+  isRemoteUpdateRef.current = false;
+}
+
+function RoomEditorSession({ roomCode, socketRef, logout }) {
   const navigate = useNavigate();
-  const { token, logout } = useAuth();
-  const socketRef = useSocket(token);
 
   const editorRef = useRef(null);
   const isRemoteUpdate = useRef(false);
   const typingTimeoutRef = useRef(null);
   const isRunningRef = useRef(false);
+  const pendingInitStateRef = useRef(null);
 
   const [users, setUsers] = useState([]);
   const [typingUsers, setTypingUsers] = useState([]);
@@ -119,6 +157,9 @@ function RoomEditor() {
     const handleRoomUsers = (userList) => {
       setUsers(userList);
 
+      const activeIds = new Set(userList.map((u) => u.socketId));
+      setTypingUsers((current) => current.filter((id) => activeIds.has(id)));
+
       const me = userList.find(
         (user) => user.socketId === socket.id
       );
@@ -137,36 +178,37 @@ function RoomEditor() {
       });
     };
 
-    const handleInitState = ({ code, language: lang }) => {
+    const handleInitState = (state) => {
+      if (!state || typeof state !== "object") return;
+      const { code, language: lang } = state;
       const editor = editorRef.current;
 
-      if (editor && code) {
-        isRemoteUpdate.current = true;
-
-        editor.setValue(code);
-
-        isRemoteUpdate.current = false;
+      if (typeof lang === "string" && lang) {
+        setLanguage(lang);
       }
 
-      if (lang) {
-        setLanguage(lang);
+      if (typeof code === "string") {
+        if (editor) {
+          applyRemoteCode(editor, code, isRemoteUpdate);
+          pendingInitStateRef.current = null;
+        } else {
+          pendingInitStateRef.current = { code, language: lang };
+        }
       }
     };
 
     const handleCodeChange = (code) => {
+      if (typeof code !== "string") return;
       const editor = editorRef.current;
+      if (!editor) {
+        pendingInitStateRef.current = {
+          ...(pendingInitStateRef.current || {}),
+          code
+        };
+        return;
+      }
 
-      if (!editor) return;
-
-      const current = editor.getValue();
-
-      if (current === code) return;
-
-      isRemoteUpdate.current = true;
-
-      editor.setValue(code);
-
-      isRemoteUpdate.current = false;
+      applyRemoteCode(editor, code, isRemoteUpdate);
     };
 
     const handleLanguageChange = (lang) => {
@@ -241,6 +283,16 @@ function RoomEditor() {
 
   const handleEditorMount = (editor) => {
     editorRef.current = editor;
+    const pending = pendingInitStateRef.current;
+    if (pending) {
+      if (typeof pending.code === "string") {
+        applyRemoteCode(editor, pending.code, isRemoteUpdate);
+      }
+      if (typeof pending.language === "string" && pending.language) {
+        setLanguage(pending.language);
+      }
+      pendingInitStateRef.current = null;
+    }
   };
 
   const handleEditorChange = (value) => {
@@ -758,20 +810,20 @@ const handleSaveUsername = async () => {
 
           {/* TYPING INDICATOR */}
 
-          {typingUsers.length > 0 && (
+          {typingUsers.length > 0 && (() => {
+            const typingNames = typingUsers.map((id) => {
+              const match = users.find((u) => u.socketId === id);
+              return match?.username || "Someone";
+            });
+            const label =
+              typingNames.length === 1
+                ? `${typingNames[0]} is typing…`
+                : typingNames.length === 2
+                  ? `${typingNames[0]} and ${typingNames[1]} are typing…`
+                  : `${typingNames.length} people are typing…`;
 
-            <div className="typing-indicator">
-
-              {typingUsers.length === 1
-                ? `${typingUsers[0].slice(
-                    0,
-                    8
-                  )} is typing…`
-                : `${typingUsers.length} people are typing…`}
-
-            </div>
-
-          )}
+            return <div className="typing-indicator">{label}</div>;
+          })()}
 
           {/* MONACO */}
 
@@ -954,6 +1006,22 @@ const handleSaveUsername = async () => {
       </div>
 
     </div>
+  );
+}
+
+function RoomEditor() {
+  const { roomCode: rawRoomCode } = useParams();
+  const roomCode = (rawRoomCode || "").trim().toUpperCase();
+  const { token, logout } = useAuth();
+  const socketRef = useSocket(token);
+
+  return (
+    <RoomEditorSession
+      key={roomCode}
+      roomCode={roomCode}
+      socketRef={socketRef}
+      logout={logout}
+    />
   );
 }
 

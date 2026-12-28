@@ -266,7 +266,10 @@ test("C-1: joined user cannot target another room via spoofed roomCode or send i
         const errMismatch = h.waitForEvent(alice, "socket-error");
         alice.emit("code-change", { roomCode: "ROOM2", code: "spoof" });
         await Promise.all([noCrossRoomCode, errMismatch]);
-        assert.equal(h._state.roomState.has("ROOM2"), false);
+        assert.deepEqual(h._state.roomState.get("ROOM2"), {
+            code: "",
+            language: "javascript"
+        });
 
         const errLang = h.waitForEvent(alice, "socket-error");
         alice.emit("language-change", { roomCode: "ROOM1", language: "brainfuck" });
@@ -394,7 +397,10 @@ test("H-4: owner cannot self-remove across tabs; removing a member kicks ALL the
         const noPostKick = h.expectNoEvent(ownerTab1, "code-change");
         aliceTab2.emit("code-change", { roomCode: "ROOM1", code: "late-attack" });
         await noPostKick;
-        assert.equal(h._state.roomState.has("ROOM1"), false);
+        assert.deepEqual(h._state.roomState.get("ROOM1"), {
+            code: "",
+            language: "javascript"
+        });
     } finally {
         await h.close();
     }
@@ -445,6 +451,7 @@ test("H-5: switching rooms and leave-room cleanly remove old room membership and
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(h._state.roomMembers.has("ROOM1"), false);
         assert.equal(h._state.roomState.has("ROOM1"), false);
+        assert.equal(h.roomMap.get("ROOM1").code, "still-secret");
     } finally {
         await h.close();
     }

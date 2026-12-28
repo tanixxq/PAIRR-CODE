@@ -27,6 +27,7 @@ export function attachSocketServer(
         RoomModel = Room,
         UserModel = User,
         getAllowedOrigins = parseAllowedOrigins,
+        persistDebounceMs = 500,
         logger = console
     } = {}
 ) {
@@ -40,6 +41,117 @@ export function attachSocketServer(
 
     const roomMembers = new Map(); // roomCode -> Set<socketId>
     const roomState = new Map(); // roomCode -> { code, language }
+    const persistenceState = new Map(); // roomCode -> { timer, dirty, version, persistedVersion, inFlight }
+    const inFlightRemovals = new Map(); // roomCode -> Set<userId>
+
+    const getOrCreatePersistenceEntry = (roomCode) => {
+        let entry = persistenceState.get(roomCode);
+        if (!entry) {
+            entry = {
+                timer: null,
+                dirty: false,
+                version: 0,
+                persistedVersion: 0,
+                inFlight: null
+            };
+            persistenceState.set(roomCode, entry);
+        }
+        return entry;
+    };
+
+    const persistRoom = async (roomCode, { dropIfClean = false } = {}) => {
+        const entry = persistenceState.get(roomCode);
+        if (!entry) return;
+
+        if (entry.timer) {
+            clearTimeout(entry.timer);
+            entry.timer = null;
+        }
+
+        if (entry.inFlight) {
+            await entry.inFlight;
+            if (!entry.dirty) {
+                if (dropIfClean && !roomMembers.has(roomCode)) {
+                    persistenceState.delete(roomCode);
+                }
+                return;
+            }
+        }
+
+        const runFlush = async () => {
+            while (entry.dirty) {
+                const state = roomState.get(roomCode);
+                if (!state) {
+                    entry.dirty = false;
+                    break;
+                }
+
+                const snapshot = {
+                    code: typeof state.code === "string" ? state.code : "",
+                    language: ALLOWED_LANGUAGES.has(state.language)
+                        ? state.language
+                        : "javascript",
+                    version: entry.version
+                };
+
+                try {
+                    if (typeof RoomModel.updateOne === "function") {
+                        await RoomModel.updateOne(
+                            { roomCode },
+                            { $set: { code: snapshot.code, language: snapshot.language } }
+                        );
+                    } else {
+                        const doc = await RoomModel.findOne({ roomCode });
+                        if (doc) {
+                            doc.code = snapshot.code;
+                            doc.language = snapshot.language;
+                            await doc.save();
+                        }
+                    }
+
+                    entry.persistedVersion = Math.max(entry.persistedVersion, snapshot.version);
+                    entry.dirty = entry.version > entry.persistedVersion;
+                } catch (error) {
+                    logger.error(
+                        `Room persistence error [${roomCode}]:`,
+                        error?.message || error
+                    );
+                    // Keep entry dirty for next scheduled/explicit flush without spinning tightly.
+                    break;
+                }
+            }
+        };
+
+        entry.inFlight = runFlush().finally(() => {
+            entry.inFlight = null;
+            if (dropIfClean && !entry.dirty && !roomMembers.has(roomCode)) {
+                persistenceState.delete(roomCode);
+            }
+        });
+
+        await entry.inFlight;
+    };
+
+    const schedulePersist = (roomCode) => {
+        const entry = getOrCreatePersistenceEntry(roomCode);
+        entry.version += 1;
+        entry.dirty = true;
+
+        if (entry.timer) {
+            clearTimeout(entry.timer);
+        }
+
+        entry.timer = setTimeout(() => {
+            entry.timer = null;
+            persistRoom(roomCode).catch(() => {});
+        }, persistDebounceMs);
+        entry.timer.unref?.();
+    };
+
+    const flushAll = async () => {
+        const codes = new Set([...persistenceState.keys(), ...roomState.keys()]);
+        await Promise.all([...codes].map((code) => persistRoom(code)));
+    };
 
     const getRoomList = (roomCode) => {
         const members = roomMembers.get(roomCode);
@@ -75,6 +187,24 @@ export function attachSocketServer(
         return roomCode;
     };
 
+    const cleanupEmptyRoom = (roomCode) => {
+        const entry = persistenceState.get(roomCode);
+        if (entry && (entry.dirty || entry.inFlight)) {
+            persistRoom(roomCode, { dropIfClean: true })
+                .finally(() => {
+                    if (!roomMembers.has(roomCode) && !persistenceState.get(roomCode)?.dirty) {
+                        roomState.delete(roomCode);
+                        persistenceState.delete(roomCode);
+                    }
+                })
+                .catch(() => {});
+            return;
+        }
+
+        roomState.delete(roomCode);
+        persistenceState.delete(roomCode);
+    };
+
     const leaveCurrentRoom = (socket) => {
         socket.data.joinSeq = (socket.data.joinSeq || 0) + 1;
         const roomCode = socket.data.roomCode;
@@ -92,7 +222,7 @@ export function attachSocketServer(
 
         if (members.size === 0) {
             roomMembers.delete(roomCode);
-            roomState.delete(roomCode);
+            cleanupEmptyRoom(roomCode);
             return;
         }
 
@@ -179,13 +309,23 @@ export function attachSocketServer(
                     return;
                 }
 
+                const isOwner = room.createdBy.toString() === socket.data.userId;
                 const isMember = room.members.some(
                     (memberId) => memberId.toString() === socket.data.userId
                 );
+                const isRemovedInDb =
+                    Array.isArray(room.removedUsers) &&
+                    room.removedUsers.some((id) => id.toString() === socket.data.userId);
+                const isRemovalInFlight = Boolean(
+                    inFlightRemovals.get(roomCode)?.has(socket.data.userId)
+                );
 
-                if (!isMember) {
+                if ((!isMember || isRemovedInDb || isRemovalInFlight) && !isOwner) {
                     socket.emit("room-access-denied", {
-                        reason: "You are not a member of this room"
+                        reason:
+                            isRemovedInDb || isRemovalInFlight
+                                ? "You were removed from this room"
+                                : "You are not a member of this room"
                     });
                     return;
                 }
@@ -194,8 +334,7 @@ export function attachSocketServer(
                     leaveCurrentRoom(socket);
                 }
 
-                socket.data.isOwner =
-                    room.createdBy.toString() === socket.data.userId;
+                socket.data.isOwner = isOwner;
                 socket.data.roomCode = roomCode;
                 socket.join(roomCode);
 
@@ -205,12 +344,20 @@ export function attachSocketServer(
 
                 roomMembers.get(roomCode).add(socket.id);
 
-                io.to(roomCode).emit("room-users", getRoomList(roomCode));
-
-                const state = roomState.get(roomCode);
-                if (state) {
-                    socket.emit("init-state", state);
+                // Hydrate room state from MongoDB when not cached in memory.
+                if (!roomState.has(roomCode)) {
+                    roomState.set(roomCode, {
+                        code: typeof room.code === "string" ? room.code : "",
+                        language:
+                            typeof room.language === "string" &&
+                            ALLOWED_LANGUAGES.has(room.language)
+                                ? room.language
+                                : "javascript"
+                    });
                 }
+
+                io.to(roomCode).emit("room-users", getRoomList(roomCode));
+                socket.emit("init-state", roomState.get(roomCode));
             })
         );
 
@@ -272,7 +419,6 @@ export function attachSocketServer(
                 const room = await RoomModel.findOne({ roomCode });
                 if (!room) return;
 
-                // Only the room owner can remove members
                 if (room.createdBy.toString() !== socket.data.userId) {
                     socket.emit("socket-error", {
                         event: "remove-member",
@@ -292,7 +438,6 @@ export function attachSocketServer(
 
                 const targetUserId = targetSocket.data.userId;
 
-                // Prevent owner from removing themselves across any tab
                 if (targetUserId === socket.data.userId) {
                     socket.emit("socket-error", {
                         event: "remove-member",
@@ -301,51 +446,71 @@ export function attachSocketServer(
                     return;
                 }
 
-                // Remove target user from the database
-                room.members = room.members.filter(
-                    (memberId) => memberId.toString() !== targetUserId
-                );
-                await room.save();
+                // Mark removal in flight synchronously to block concurrent join-room races.
+                if (!inFlightRemovals.has(roomCode)) {
+                    inFlightRemovals.set(roomCode, new Set());
+                }
+                inFlightRemovals.get(roomCode).add(targetUserId);
 
-                // Revoke access across ALL of the target user's tabs in this room immediately
-                const members = roomMembers.get(roomCode);
-                const socketsToKick = [];
+                try {
+                    room.members = room.members.filter(
+                        (memberId) => memberId.toString() !== targetUserId
+                    );
+                    if (!Array.isArray(room.removedUsers)) {
+                        room.removedUsers = [];
+                    }
+                    if (!room.removedUsers.some((id) => id.toString() === targetUserId)) {
+                        room.removedUsers.push(targetUserId);
+                    }
+                    await room.save();
 
-                if (members) {
-                    for (const socketId of [...members]) {
-                        const memberSocket = io.sockets.sockets.get(socketId);
-                        if (
-                            memberSocket &&
-                            memberSocket.data.userId === targetUserId
-                        ) {
-                            socketsToKick.push(memberSocket);
-                            members.delete(socketId);
-                            memberSocket.leave(roomCode);
-                            memberSocket.data.joinSeq = (memberSocket.data.joinSeq || 0) + 1;
-                            memberSocket.data.roomCode = null;
-                            memberSocket.data.isOwner = false;
-                            io.to(roomCode).emit("typing-stop", socketId);
+                    // Revoke access across ALL of the target user's tabs in this room immediately.
+                    const members = roomMembers.get(roomCode);
+                    const socketsToKick = [];
+
+                    if (members) {
+                        for (const socketId of [...members]) {
+                            const memberSocket = io.sockets.sockets.get(socketId);
+                            if (
+                                memberSocket &&
+                                memberSocket.data.userId === targetUserId
+                            ) {
+                                socketsToKick.push(memberSocket);
+                                members.delete(socketId);
+                                memberSocket.leave(roomCode);
+                                memberSocket.data.joinSeq =
+                                    (memberSocket.data.joinSeq || 0) + 1;
+                                memberSocket.data.roomCode = null;
+                                memberSocket.data.isOwner = false;
+                                io.to(roomCode).emit("typing-stop", socketId);
+                            }
+                        }
+
+                        if (members.size === 0) {
+                            roomMembers.delete(roomCode);
+                            cleanupEmptyRoom(roomCode);
                         }
                     }
 
-                    if (members.size === 0) {
-                        roomMembers.delete(roomCode);
-                        roomState.delete(roomCode);
+                    for (const kickedSocket of socketsToKick) {
+                        kickedSocket.emit("member-removed", { roomCode });
+                        setTimeout(() => {
+                            if (kickedSocket.connected) {
+                                kickedSocket.disconnect(true);
+                            }
+                        }, 50).unref?.();
+                    }
+
+                    io.to(roomCode).emit("room-users", getRoomList(roomCode));
+                } finally {
+                    const set = inFlightRemovals.get(roomCode);
+                    if (set) {
+                        set.delete(targetUserId);
+                        if (set.size === 0) {
+                            inFlightRemovals.delete(roomCode);
+                        }
                     }
                 }
-
-                for (const kickedSocket of socketsToKick) {
-                    kickedSocket.emit("member-removed", { roomCode });
-                    // Authorization is already revoked synchronously above;
-                    // disconnect on next tick so the event flushes cleanly.
-                    setTimeout(() => {
-                        if (kickedSocket.connected) {
-                            kickedSocket.disconnect(true);
-                        }
-                    }, 50).unref?.();
-                }
-
-                io.to(roomCode).emit("room-users", getRoomList(roomCode));
             })
         );
 
@@ -422,6 +587,7 @@ export function attachSocketServer(
 
                 state.code = code;
                 roomState.set(roomCode, state);
+                schedulePersist(roomCode);
 
                 socket.to(roomCode).emit("code-change", code);
             })
@@ -478,6 +644,7 @@ export function attachSocketServer(
 
                 state.language = language;
                 roomState.set(roomCode, state);
+                schedulePersist(roomCode);
 
                 socket.to(roomCode).emit("language-change", language);
             })
@@ -534,9 +701,9 @@ export function attachSocketServer(
         });
     });
 
-    // Expose read-only inspection helpers for tests
     return {
         io,
-        _state: { roomMembers, roomState }
+        flushAll,
+        _state: { roomMembers, roomState, persistenceState, inFlightRemovals }
     };
 }
