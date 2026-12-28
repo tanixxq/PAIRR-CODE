@@ -1,31 +1,22 @@
 import { createRoom, joinRoom } from "../Services/roomServices.js";
+import { validateRoomCodeInput, validateRoomName } from "../utils/validators.js";
 
-export const create = async (req, res) => {
+export const create = async (req, res, next) => {
     try {
-        const { name } = req.body;
-        const userId = req.userId;
-
-        const room = await createRoom({ name, userId });
-
-        res.status(201).json({ message: "Room created", room });
+        const name = validateRoomName(req.body?.name);
+        const room = await createRoom({ name, userId: req.userId });
+        return res.status(201).json({ message: "Room created", room });
     } catch (error) {
-        res.status(400).json({ message: error.message });
+        return next(error);
     }
 };
 
-export const join = async (req, res) => {
+export const join = async (req, res, next) => {
     try {
-        const { roomCode } = req.body;
-        const userId = req.userId;
-
-        if (!roomCode) {
-            return res.status(400).json({ message: "Room code is required" });
-        }
-
-        const room = await joinRoom({ roomCode, userId });
-
-        res.status(200).json({ message: "Joined room", room });
+        const roomCode = validateRoomCodeInput(req.body?.roomCode);
+        const room = await joinRoom({ roomCode, userId: req.userId });
+        return res.status(200).json({ message: "Joined room", room });
     } catch (error) {
-        res.status(400).json({ message: error.message });
+        return next(error);
     }
 };

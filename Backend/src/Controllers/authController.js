@@ -1,53 +1,57 @@
-import { registerUser, loginUser,updateUsername } from "../Services/AuthServices.js";
+import {
+    getUserProfile,
+    loginUser,
+    registerUser,
+    updateUsername
+} from "../Services/AuthServices.js";
+import {
+    validateLoginInput,
+    validateRegisterInput,
+    validateUsernameInput
+} from "../utils/validators.js";
 
-export const register = async (req, res) => {
+export const register = async (req, res, next) => {
     try {
-        const { username, email, password } = req.body;
-
-        if (!username || !email || !password) {
-            return res.status(400).json({ message: "All fields are required" });
-        }
-
-        const user = await registerUser({ username, email, password });
-
-        res.status(201).json({ message: "User registered successfully", user });
+        const input = validateRegisterInput(req.body);
+        const user = await registerUser(input);
+        return res.status(201).json({ message: "User registered successfully", user });
     } catch (error) {
-        res.status(400).json({ message: error.message });
+        return next(error);
     }
 };
 
-export const login = async (req, res) => {
+export const login = async (req, res, next) => {
     try {
-        const { email, password } = req.body;
-
-        if (!email || !password) {
-            return res.status(400).json({ message: "Email and password are required" });
-        }
-
-        const result = await loginUser({ email, password });
-
-        res.status(200).json({ message: "Login successful", ...result });
+        const input = validateLoginInput(req.body);
+        const result = await loginUser(input);
+        return res.status(200).json({ message: "Login successful", ...result });
     } catch (error) {
-        res.status(401).json({ message: error.message });
+        return next(error);
     }
 };
 
-export const changeUsername = async (req, res) => {
+export const me = async (req, res, next) => {
     try {
-        const { username } = req.body;
+        const user = await getUserProfile(req.userId);
+        return res.status(200).json({
+            message: "You are authenticated",
+            userId: req.userId,
+            user
+        });
+    } catch (error) {
+        return next(error);
+    }
+};
 
-        if (!username || !username.trim()) {
-            return res
-                .status(400)
-                .json({ message: "Username is required" });
-        }
-
+export const changeUsername = async (req, res, next) => {
+    try {
+        const cleanUsername = validateUsernameInput(req.body);
         const user = await updateUsername({
             userId: req.userId,
-            username
+            username: cleanUsername
         });
 
-        res.status(200).json({
+        return res.status(200).json({
             message: "Username updated successfully",
             user: {
                 id: user._id,
@@ -56,8 +60,6 @@ export const changeUsername = async (req, res) => {
             }
         });
     } catch (error) {
-        res.status(400).json({
-            message: error.message
-        });
+        return next(error);
     }
 };

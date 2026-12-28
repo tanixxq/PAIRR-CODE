@@ -24,7 +24,24 @@ const roomSchema = new mongoose.Schema(
                 type: mongoose.Schema.Types.ObjectId,
                 ref: "User"
             }
-        ]
+        ],
+
+        removedUsers: [
+            {
+                type: mongoose.Schema.Types.ObjectId,
+                ref: "User"
+            }
+        ],
+
+        code: {
+            type: String,
+            default: ""
+        },
+
+        language: {
+            type: String,
+            default: "javascript"
+        }
     },
 
     { timestamps: true }

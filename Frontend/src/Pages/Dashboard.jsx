@@ -1,12 +1,11 @@
 import { useState } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
-import axios from "axios";
-import { API_URL } from "../config.js";
+import { apiClient } from "../api/client.js";
 import { useAuth } from "../Hooks/useAuth.js";
 import "./Dashboard.css";
 
 function Dashboard() {
-  const { token, logout } = useAuth();
+  const { logout } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const notice = location.state?.notice || "";
@@ -19,19 +18,13 @@ function Dashboard() {
   const [isCreating, setIsCreating] = useState(false);
   const [isJoining, setIsJoining] = useState(false);
 
-  const authHeader = { headers: { Authorization: `Bearer ${token}` } };
-
   const handleCreate = async (e) => {
     e.preventDefault();
     setCreateError("");
     setIsCreating(true);
 
     try {
-      const res = await axios.post(
-        `${API_URL}/rooms/create`,
-        { name: roomName },
-        authHeader
-      );
+      const res = await apiClient.post("/rooms/create", { name: roomName });
       setCreatedRoom(res.data.room);
     } catch (error) {
       setCreateError(error.response?.data?.message || "Couldn't create room");
@@ -46,11 +39,9 @@ function Dashboard() {
     setIsJoining(true);
 
     try {
-      const res = await axios.post(
-        `${API_URL}/rooms/join`,
-        { roomCode: joinCode.trim().toUpperCase() },
-        authHeader
-      );
+      const res = await apiClient.post("/rooms/join", {
+        roomCode: joinCode.trim().toUpperCase()
+      });
       navigate(`/room/${res.data.room.roomCode}`);
     } catch (error) {
       setJoinError(error.response?.data?.message || "Couldn't join room");
@@ -63,7 +54,7 @@ function Dashboard() {
     <div className="dashboard">
       <nav className="dashboard-nav">
         <span className="dashboard-nav__logo">paircode<span className="cursor-blink">_</span></span>
-        <button className="dashboard-nav__logout" onClick={logout}>Log out</button>
+        <button className="dashboard-nav__logout" onClick={() => logout("")}>Log out</button>
       </nav>
 
       <main className="dashboard-main">

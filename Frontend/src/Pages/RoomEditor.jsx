@@ -3,8 +3,7 @@ import { useParams, useNavigate, Link } from "react-router-dom";
 import { useSocket } from "../Hooks/useSocket.js";
 import Editor from "@monaco-editor/react";
 import "./RoomEditor.css";
-import axios from "axios";
-import { API_URL } from "../config.js";
+import { apiClient } from "../api/client.js";
 import { useAuth } from "../Hooks/useAuth.js";
 
 const AVATAR_COLORS = [
@@ -65,7 +64,7 @@ function RoomEditor() {
   const { roomCode: rawRoomCode } = useParams();
   const roomCode = (rawRoomCode || "").trim().toUpperCase();
   const navigate = useNavigate();
-  const { token } = useAuth();
+  const { token, logout } = useAuth();
   const socketRef = useSocket(token);
 
   const editorRef = useRef(null);
@@ -106,6 +105,15 @@ function RoomEditor() {
       setConnected(false);
       setMyId(null);
       setTypingUsers([]);
+    };
+
+    const handleConnectError = (error) => {
+      setConnected(false);
+      const msg = error?.message || "";
+      if (/not authorized|invalid token|no token|user not found/i.test(msg)) {
+        socket.disconnect();
+        logout("Your session has expired. Please log in again.");
+      }
     };
 
     const handleRoomUsers = (userList) => {
@@ -192,6 +200,7 @@ function RoomEditor() {
 
     socket.on("connect", handleConnect);
     socket.on("disconnect", handleDisconnect);
+    socket.on("connect_error", handleConnectError);
     socket.on("room-users", handleRoomUsers);
     socket.on("room-access-denied", handleRoomAccessDenied);
     socket.on("init-state", handleInitState);
@@ -214,6 +223,7 @@ function RoomEditor() {
 
       socket.off("connect", handleConnect);
       socket.off("disconnect", handleDisconnect);
+      socket.off("connect_error", handleConnectError);
       socket.off("room-users", handleRoomUsers);
       socket.off("room-access-denied", handleRoomAccessDenied);
       socket.off("init-state", handleInitState);
@@ -223,7 +233,7 @@ function RoomEditor() {
       socket.off("typing-stop", handleTypingStop);
       socket.off("member-removed", handleMemberRemoved);
     };
-  }, [roomCode, socketRef, navigate]);
+  }, [roomCode, socketRef, navigate, logout]);
 
   // =========================
   // EDITOR
@@ -301,17 +311,9 @@ function RoomEditor() {
 
 const handleSaveUsername = async () => {
   try {
-      const response = await axios.patch(
-          `${API_URL}/auth/username`,
-          {
-              username: usernameInput
-          },
-          {
-              headers: {
-                  Authorization: `Bearer ${token}`
-              }
-          }
-      );
+      const response = await apiClient.patch("/auth/username", {
+        username: usernameInput
+      });
 
       setUsername(response.data.user.username);
 
@@ -368,17 +370,14 @@ const handleSaveUsername = async () => {
     setOutput(null);
 
     try {
-      const res = await axios.post(
-        `${API_URL}/execute`,
+      const res = await apiClient.post(
+        "/execute",
         {
           language,
           code,
           input
         },
         {
-          headers: {
-            Authorization: `Bearer ${token}`
-          },
           timeout: RUN_TIMEOUT_MS
         }
       );

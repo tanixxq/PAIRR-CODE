@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import axios from "axios";
-import { API_URL } from "../config.js";
+import { apiClient } from "../api/client.js";
 import "./Register.css";
 
 function Register() {
@@ -18,7 +17,7 @@ function Register() {
     setIsSubmitting(true);
 
     try {
-      await axios.post(`${API_URL}/auth/register`, { username, email, password });
+      await apiClient.post("/auth/register", { username, email, password });
       navigate("/login");
     } catch (error) {
       setMessage(error.response?.data?.message || "Something went wrong");
