@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import axios from "axios";
-import { API_URL } from "../config.js";
+import { apiClient } from "../api/client.js";
 import "./Register.css";
 
 function Register() {
@@ -18,7 +17,7 @@ function Register() {
     setIsSubmitting(true);
 
     try {
-      await axios.post(`${API_URL}/auth/register`, { username, email, password });
+      await apiClient.post("/auth/register", { username, email, password });
       navigate("/login");
     } catch (error) {
       setMessage(error.response?.data?.message || "Something went wrong");
@@ -34,27 +33,37 @@ function Register() {
         <h2>Create an account</h2>
         <form className="auth-form" onSubmit={handleSubmit}>
           <div className="auth-field">
-            <label>Username</label>
+            <label htmlFor="register-username">Username</label>
             <input
+              id="register-username"
               type="text"
+              autoComplete="username"
+              minLength={3}
+              maxLength={20}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               required
             />
           </div>
           <div className="auth-field">
-            <label>Email</label>
+            <label htmlFor="register-email">Email</label>
             <input
+              id="register-email"
               type="email"
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               required
             />
           </div>
           <div className="auth-field">
-            <label>Password</label>
+            <label htmlFor="register-password">Password</label>
             <input
+              id="register-password"
               type="password"
+              autoComplete="new-password"
+              minLength={8}
+              maxLength={128}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required

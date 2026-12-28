@@ -11,6 +11,8 @@ export const ALLOWED_LANGUAGES = new Set([
 ]);
 
 export const MAX_CODE_BYTES = 200 * 1024; // 200 KB
+export const MAX_STDIN_BYTES = 64 * 1024; // 64 KB
+export const DEFAULT_JUDGE0_BASE_URL = "https://ce.judge0.com";
 
 export function normalizeOrigin(origin) {
     if (typeof origin !== "string") return "";

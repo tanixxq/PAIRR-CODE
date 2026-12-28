@@ -195,3 +195,120 @@
     color: var(--accent-a);
     margin-bottom: 20px;
   }
+
+  .panel-field__label {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .visibility-toggle {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .visibility-option {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 13px;
+    padding: 9px 10px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease;
+  }
+
+  .visibility-option:hover {
+    border-color: var(--text-muted);
+    color: var(--text);
+  }
+
+  .visibility-option--active {
+    border-color: var(--accent-a);
+    color: var(--accent-a);
+    background: rgba(94, 234, 212, 0.08);
+  }
+
+  .visibility-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .visibility-badge {
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    padding: 2px 6px;
+    border: 1px solid var(--border);
+  }
+
+  .visibility-badge--public {
+    color: var(--accent-a);
+    border-color: rgba(94, 234, 212, 0.4);
+  }
+
+  .visibility-badge--private {
+    color: #FBBF24;
+    border-color: rgba(251, 191, 36, 0.4);
+  }
+
+  .panel-pending {
+    color: #FBBF24;
+    font-size: 13px;
+    margin-top: 4px;
+    line-height: 1.5;
+  }
+
+  .panel-pending-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-top: 6px;
+    padding: 12px;
+    background: rgba(251, 191, 36, 0.08);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    color: #FBBF24;
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  .panel-pending-card__dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #FBBF24;
+    margin-top: 5px;
+    flex-shrink: 0;
+    animation: pending-pulse 1.2s ease-in-out infinite;
+  }
+
+  @keyframes pending-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+
+  .panel-pending-card__body {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .panel-pending-card__sub {
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .panel-pending-card__dismiss {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 10.5px;
+    padding: 3px 7px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .panel-pending-card__dismiss:hover {
+    border-color: var(--text-muted);
+    color: var(--text);
+  }

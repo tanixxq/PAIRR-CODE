@@ -85,8 +85,8 @@ function Landing() {
           </h1>
           <p className="hero-sub">
             PAIRCODE is a browser-based editor where you and a teammate write,
-            run, and debug code in the same session — live cursors, shared
-            files, one room code to join.
+            run, and debug code in the same session — shared code, synced
+            languages, custom input, and live room presence.
           </p>
           <div className="hero-actions">
             <Link to="/register" className="btn btn--a">Start a session</Link>
@@ -128,12 +128,12 @@ function Landing() {
             <p>See who's in the room, who joined, who left — updated the instant it happens.</p>
           </div>
           <div className="feature feature--a">
-            <h3>Shareable rooms</h3>
-            <p>Create a room, get a short code, send it to a teammate. They're in the session in one step.</p>
+            <h3>Public &amp; private rooms</h3>
+            <p>Share a short code to start pairing immediately, or choose private mode for owner-approved access.</p>
           </div>
           <div className="feature feature--b">
-            <h3>Real accounts</h3>
-            <p>JWT-based auth keeps your rooms and sessions tied to you, not a browser tab.</p>
+            <h3>Shared code execution</h3>
+            <p>Run JavaScript, TypeScript, Python, Java, C++, C, and Go with custom input and synced results for the whole room.</p>
           </div>
         </div>
       </section>

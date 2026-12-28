@@ -1,7 +1,6 @@
 import { useState } from "react";
-import { useNavigate, Link } from "react-router-dom";
-import axios from "axios";
-import { API_URL } from "../config.js";
+import { useNavigate, useLocation, Link } from "react-router-dom";
+import { apiClient } from "../api/client.js";
 import { useAuth } from "../Hooks/useAuth.js";
 import "./Login.css";
 
@@ -10,17 +9,20 @@ function Login() {
   const [password, setPassword] = useState("");
   const [message, setMessage] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const { login } = useAuth();
+  const { login, authNotice, clearAuthNotice } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const notice = location.state?.notice || authNotice;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setMessage("");
+    clearAuthNotice();
     setIsSubmitting(true);
 
     try {
-      const res = await axios.post(`${API_URL}/auth/login`, { email, password });
-      login(res.data.token);
+      const res = await apiClient.post("/auth/login", { email, password });
+      login(res.data.token, res.data.user || null);
       navigate("/dashboard");
     } catch (error) {
       setMessage(error.response?.data?.message || "Something went wrong");
@@ -36,18 +38,22 @@ function Login() {
         <h2>Welcome back</h2>
         <form className="auth-form" onSubmit={handleSubmit}>
           <div className="auth-field">
-            <label>Email</label>
+            <label htmlFor="login-email">Email</label>
             <input
+              id="login-email"
               type="email"
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               required
             />
           </div>
           <div className="auth-field">
-            <label>Password</label>
+            <label htmlFor="login-password">Password</label>
             <input
+              id="login-password"
               type="password"
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               required
@@ -57,7 +63,12 @@ function Login() {
             {isSubmitting ? "Logging in…" : "Log in"}
           </button>
         </form>
-        {message && <p className="auth-message auth-message--error">❌ {message}</p>}
+        {notice && !message && (
+          <p className="auth-message auth-message--error" role="alert">
+            {notice}
+          </p>
+        )}
+        {message && <p className="auth-message auth-message--error" role="alert">❌ {message}</p>}
         <p className="auth-switch">No account? <Link to="/register">Create one</Link></p>
       </div>
     </div>

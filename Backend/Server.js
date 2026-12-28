@@ -14,7 +14,15 @@ async function startServer() {
     await connectDB();
 
     const server = http.createServer(app);
-    const { io } = attachSocketServer(server);
+    const socketHandle = attachSocketServer(server, {
+        executionCoordinator: app.locals.executionCoordinator
+    });
+    const { io, flushAll } = socketHandle;
+    app.locals.socketControls = {
+        revokeUserFromRoom: socketHandle.revokeUserFromRoom,
+        notifyOwnerJoinRequest: socketHandle.notifyOwnerJoinRequest,
+        notifyRequestDecided: socketHandle.notifyRequestDecided
+    };
 
     let shuttingDown = false;
     const shutdown = (signal) => {
@@ -22,16 +30,22 @@ async function startServer() {
         shuttingDown = true;
         console.log(`${signal} received, shutting down gracefully...`);
 
-        // Socket.IO's io.close() closes the attached HTTP server as well.
-        io.close(async () => {
-            try {
-                await mongoose.connection.close();
-                process.exit(0);
-            } catch (error) {
-                console.error("Error closing database connection:", error.message);
-                process.exit(1);
-            }
-        });
+        // Flush pending room state writes before closing Socket.IO and MongoDB.
+        Promise.resolve(flushAll())
+            .catch((error) => {
+                console.error("Error flushing room state:", error.message);
+            })
+            .finally(() => {
+                io.close(async () => {
+                    try {
+                        await mongoose.connection.close();
+                        process.exit(0);
+                    } catch (error) {
+                        console.error("Error closing database connection:", error.message);
+                        process.exit(1);
+                    }
+                });
+            });
 
         setTimeout(() => {
             process.exit(1);

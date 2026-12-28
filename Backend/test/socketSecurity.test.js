@@ -266,7 +266,10 @@ test("C-1: joined user cannot target another room via spoofed roomCode or send i
         const errMismatch = h.waitForEvent(alice, "socket-error");
         alice.emit("code-change", { roomCode: "ROOM2", code: "spoof" });
         await Promise.all([noCrossRoomCode, errMismatch]);
-        assert.equal(h._state.roomState.has("ROOM2"), false);
+        assert.deepEqual(h._state.roomState.get("ROOM2"), {
+            code: "",
+            language: "javascript"
+        });
 
         const errLang = h.waitForEvent(alice, "socket-error");
         alice.emit("language-change", { roomCode: "ROOM1", language: "brainfuck" });
@@ -394,7 +397,10 @@ test("H-4: owner cannot self-remove across tabs; removing a member kicks ALL the
         const noPostKick = h.expectNoEvent(ownerTab1, "code-change");
         aliceTab2.emit("code-change", { roomCode: "ROOM1", code: "late-attack" });
         await noPostKick;
-        assert.equal(h._state.roomState.has("ROOM1"), false);
+        assert.deepEqual(h._state.roomState.get("ROOM1"), {
+            code: "",
+            language: "javascript"
+        });
     } finally {
         await h.close();
     }
@@ -445,6 +451,7 @@ test("H-5: switching rooms and leave-room cleanly remove old room membership and
         await new Promise((r) => setTimeout(r, 40));
         assert.equal(h._state.roomMembers.has("ROOM1"), false);
         assert.equal(h._state.roomState.has("ROOM1"), false);
+        assert.equal(h.roomMap.get("ROOM1").code, "still-secret");
     } finally {
         await h.close();
     }
@@ -497,6 +504,82 @@ test("Concurrency: stale join-room cannot override a newer switch or resurrect a
     } finally {
         room1Delayed = false;
         releaseRoom1?.();
+        await h.close();
+    }
+});
+
+test("Reactive socket lifecycle: autoConnect:false joins both users, catches connect_error, and re-joins after reconnect", async () => {
+    const h = createTestHarness(defaultFixtures());
+    const url = await h.listen();
+
+    const created = [];
+    const makeDeferredClient = (token) => {
+        const c = ioClient(url, {
+            auth: { token },
+            autoConnect: false,
+            reconnection: false,
+            forceNew: true,
+            transports: ["websocket"]
+        });
+        created.push(c);
+        return c;
+    };
+
+    try {
+        // Attach connect_error BEFORE connect() so first auth failure is never missed
+        const bad = makeDeferredClient("invalid-token");
+        const badErrP = h.waitForEvent(bad, "connect_error");
+        bad.connect();
+        const badErr = await badErrP;
+        assert.match(badErr.message, /invalid token/i);
+
+        // Simulate reactive socket delivery: attach listeners first, then connect()
+        const owner = makeDeferredClient(h.signToken("owner-1"));
+        const alice = makeDeferredClient(h.signToken("member-1"));
+
+        const ownerSawTwo = new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error("Owner never saw 2 room users")), 2000);
+            owner.on("room-users", (list) => {
+                if (list.length === 2) {
+                    clearTimeout(timer);
+                    resolve(list);
+                }
+            });
+        });
+
+        const ownerConnected = new Promise((resolve) => {
+            owner.on("connect", () => {
+                owner.emit("join-room", "ROOM1");
+                resolve();
+            });
+        });
+        const aliceConnected = new Promise((resolve) => {
+            alice.on("connect", () => {
+                alice.emit("join-room", "ROOM1");
+                resolve();
+            });
+        });
+
+        owner.connect();
+        alice.connect();
+
+        await Promise.all([ownerConnected, aliceConnected]);
+        const users = await ownerSawTwo;
+        assert.equal(users.length, 2);
+        assert.deepEqual(
+            users.map((u) => u.userId).sort(),
+            ["member-1", "owner-1"]
+        );
+
+        // Simulate disconnect + reconnect -> connect listener re-emits join-room cleanly
+        const aliceRejoined = h.waitForEvent(alice, "room-users");
+        alice.disconnect();
+        await new Promise((r) => setTimeout(r, 40));
+        alice.connect();
+        const afterReconnect = await aliceRejoined;
+        assert.equal(afterReconnect.length, 2);
+    } finally {
+        for (const c of created) c.disconnect();
         await h.close();
     }
 });
